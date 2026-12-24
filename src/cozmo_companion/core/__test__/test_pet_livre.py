@@ -43,6 +43,7 @@ class TestCompanionPetLivre(unittest.TestCase):
         app.cli.anim_controller.playing_audio = False
         app.cli.anim_controller.queue.is_empty.return_value = True
         app._vida = MagicMock(dormindo=False)
+        app._base = MagicMock(mesa_escolhida=True)
         app._falando = False
         app._llm_ocupado = False
         app._ultimo_tts_fim = 0.0

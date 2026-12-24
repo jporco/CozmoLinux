@@ -65,6 +65,7 @@ class VivoNaBase:
         max_a = robot.MAX_HEAD_ANGLE.radians
         centro = angulo_cabeca_neutro()
         alvo = centro + random.uniform(-0.05, 0.10)
+        cli._cozmo_cabeca_programatica_ate = time.monotonic() + 1.5
         cli.set_head_angle(max(min_a, min(max_a, alvo)))
 
     def tick_cabeca_base(self, cli: "pycozmo.Client") -> None:
@@ -79,6 +80,7 @@ class VivoNaBase:
         centro = angulo_cabeca_neutro()
         alvo = centro + random.uniform(-0.04, 0.07)
         try:
+            cli._cozmo_cabeca_programatica_ate = agora + 1.5
             cli.set_head_angle(
                 max(min_a, min(max_a, alvo)),
                 max_speed=float(os.environ.get("BASE_HEAD_SPEED", "6.0")),

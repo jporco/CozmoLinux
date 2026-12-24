@@ -117,7 +117,9 @@ class RecuperadorCozmo01:
             return ResultadoRecuperacao()
 
         from cozmo_companion.core.motor_cozmo import (
+            base_oled_stable_only,
             cortar_flood_udp_base,
+            keeper_base_ativo,
             detectar_cozmo01_suspeito,
             oled_frame_recente,
             oled_charger_vivo,
@@ -153,6 +155,19 @@ class RecuperadorCozmo01:
         # pulso esparso deixa o link drenar e o RX volta sem reset.
         intervalo_pulso = float(os.environ.get("COZMO_BASE_STALL_PULSO_S", "1.5"))
         pode_pulsar = agora - self._ultimo_pulso_stall >= intervalo_pulso
+
+        # A preventiva antiga reabria o AnimationController (30 fps) para tocar
+        # um clip mesmo quando o keeper estava emitindo e o RX ainda respondia.
+        # Trate a pressão no TX com a via leve, sem trocar o dono do OLED.
+        if (
+            g.rx_ok and rx_link_ok() and drx <= 0 and dtx >= prevent_dtx_base()
+            and base_oled_stable_only() and keeper_base_ativo() and oled_frame_recente(8.0)
+        ):
+            if not busy and not quieto and pode_pulsar:
+                self._ultimo_pulso_stall = agora
+                cortar_flood_udp_base(cli)
+                return ResultadoRecuperacao(in_place=True)
+            return ResultadoRecuperacao()
 
         if drx <= 0 and dtx >= prevent_dtx_base() and pode_pulsar:
             self._ultimo_pulso_stall = agora

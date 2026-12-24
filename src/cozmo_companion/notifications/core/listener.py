@@ -172,11 +172,7 @@ class OuvinteNotificacoes:
         notif = parse_strings_notify(strings)
         if not notif:
             return
-        logger.debug(
-            "Notify KDE: app=%r titulo=%r",
-            notif.app,
-            (notif.titulo or "")[:40],
-        )
+        logger.debug("Notify KDE: app=%r", notif.app)
         try:
             self._callback(notif)
         except Exception as exc:

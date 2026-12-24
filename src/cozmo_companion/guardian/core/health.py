@@ -184,6 +184,13 @@ def ler_log(
     agora = time.time()
     corte = agora - janela_erro_s
 
+    # O unit atual grava cozmo-companion.log. Preserve o fallback para
+    # instalações antigas sem o arquivo canônico (outras entradas --log são literais).
+    if caminho.name == "cozmo-companion.log" and not caminho.is_file():
+        legado = caminho.with_name("cozmo-companheiro.log")
+        if legado.is_file():
+            caminho = legado
+
     if caminho.is_file():
         try:
             bloco = _tail_linhas(caminho, max_linhas)
@@ -212,18 +219,22 @@ def ler_log(
                     if ultimo_erro is None:
                         ultimo_erro = linha.strip()[-120:]
                 if ts and ts >= corte:
-                    if "carregando=True" in linha:
-                        carregando = True
-                    elif "carregando=False" in linha:
-                        carregando = False
-                    if "Na base:" in linha or "preso_na_base=True" in linha:
-                        na_base = True
-                    if "saiu da base" in linha.lower():
-                        na_base = False
+                    # Iteração do mais novo ao mais antigo: a primeira informação
+                    # de cada campo vence. Não ressuscitar estados antigos.
+                    if carregando is None:
+                        if "carregando=True" in linha:
+                            carregando = True
+                        elif "carregando=False" in linha:
+                            carregando = False
+                    if na_base is None:
+                        if "saiu da base" in linha.lower() or "preso_na_base=False" in linha:
+                            na_base = False
+                        elif "Na base:" in linha or "preso_na_base=True" in linha:
+                            na_base = True
             if sessao is not None and ultimo_heartbeat is not None:
                 sessao = _sessao_com_idade(
                     sessao,
-                    max(0.0, agora - ultimo_heartbeat),
+                    min(sessao.idade_s, max(0.0, agora - ultimo_heartbeat)),
                 )
         except OSError:
             pass

@@ -17,7 +17,7 @@ from cozmo_companion.core.anims import (
     escolher_ctx,
 )
 from cozmo_companion.core.charger import (
-    abaixo_limite_manutencao,
+    bateria_baixa,
     carregando,
     em_base,
     modo_botao,
@@ -108,6 +108,11 @@ class SensoresMesa:
     def sensor_mais_fraco(self) -> int:
         return min(range(4), key=lambda i: self.cliff[i] if _sensor_ativo(self.cliff[i]) else 99999)
 
+    @property
+    def chao_observado(self) -> bool:
+        ativos = [v for v in self.cliff if _sensor_ativo(v)]
+        return bool(ativos) and min(ativos) >= CLIFF_MIN_RAW
+
 
 class MesaSegura:
     """Ativa stop-on-cliff do firmware e reage a bordas."""
@@ -115,6 +120,7 @@ class MesaSegura:
     def __init__(self, cli: pycozmo.Client):
         self.cli = cli
         self._bloqueado = True
+        self._cliff_configurado = None
         self.sensores = SensoresMesa(cli, self)
         self._ultimo_susto = 0.0
         cli.add_handler(event.EvtCliffDetectedChange, self._on_cliff)
@@ -139,7 +145,10 @@ class MesaSegura:
 
     def set_bloqueado(self, bloqueado: bool) -> None:
         """True na base — sem cliff, sem exploração."""
+        if self._bloqueado == bloqueado and getattr(self, "_cliff_configurado", None) == bloqueado:
+            return
         self._bloqueado = bloqueado
+        self._cliff_configurado = bloqueado
         if bloqueado:
             self.sensores._baseline = None
             self.sensores._amostras_chao = 0
@@ -199,10 +208,12 @@ class ExploradorMesa:
         *,
         obstaculo_frontal: Callable[[], bool] | None = None,
         evento_recente: Callable[[], bool] | None = None,
+        visao_disponivel: Callable[[], bool] | None = None,
     ):
         self._segura = segura
         self._obstaculo_frontal = obstaculo_frontal
         self._evento_recente = evento_recente
+        self._visao_disponivel = visao_disponivel
         self._estado = "off"
         self._ate = 0.0
         self._proxima = time.monotonic() + random.uniform(
@@ -221,6 +232,10 @@ class ExploradorMesa:
     @property
     def andando(self) -> bool:
         return self._estado == "andar"
+
+    @property
+    def movendo_rodas(self) -> bool:
+        return self._estado in ("andar", "girar", "recuando")
 
     def antecipar(self, segundos: float = 3.0) -> None:
         """Encurta espera até a próxima exploração."""
@@ -282,11 +297,18 @@ class ExploradorMesa:
     def _iniciar_exploracao(self, cli: pycozmo.Client) -> None:
         if self._segura.movimento_travado(cli):
             return
-        if abaixo_limite_manutencao(cli) and not (em_base(cli) or na_base(cli)):
+        if bateria_baixa(cli) and not (em_base(cli) or na_base(cli)):
             return
         so_cabeca = self._segura.rodas_travadas(cli)
         if so_cabeca:
             acao = random.choice(("pausa", "olhar", "olhar", "pausa", "olhar"))
+        elif (
+            self._visao_disponivel is not None and not self._visao_disponivel()
+            or self._obstaculo_frontal is not None and self._obstaculo_frontal()
+            or self._segura.sensores.perigo_borda()
+            or not self._segura.sensores.chao_observado
+        ):
+            acao = "olhar"
         elif self._pos_emergencia:
             # Acabou de recuar de algo — para e olha em volta antes de seguir,
             # em vez de já sair andando de novo na mesma direção.
@@ -372,7 +394,7 @@ class ExploradorMesa:
     def tick(self, cli: pycozmo.Client) -> None:
         from cozmo_companion.core.charger import base_sempre_na_carga
 
-        if base_sempre_na_carga():
+        if base_sempre_na_carga() and not modo_botao():
             if self._estado != "off":
                 self.parar_tudo(cli)
             return
@@ -397,6 +419,16 @@ class ExploradorMesa:
 
         agora = time.monotonic()
         sens = self._segura.sensores
+
+        if self._estado in ("andar", "girar", "recuando") and (
+            not sens.chao_observado
+            or self._visao_disponivel is not None and not self._visao_disponivel()
+        ):
+            self._parar(cli)
+            self._estado = "pausa"
+            self._ate = agora + 1.0
+            logger.info("Exploração pausada — aguardando câmera e leitura do chão")
+            return
 
         if self._estado in ("andar", "girar"):
             self._checar_perigo(cli, sens)
@@ -439,8 +471,9 @@ class ExploradorMesa:
         if self._estado != "off" or agora < self._proxima:
             return
 
-        if abaixo_limite_manutencao(cli) and not (em_base(cli) or na_base(cli)):
+        if bateria_baixa(cli) and not (em_base(cli) or na_base(cli)):
             self._proxima = agora + 60
+            logger.info("Exploração pausada — bateria baixa, recolocar no carregador")
             return
 
         self._iniciar_exploracao(cli)

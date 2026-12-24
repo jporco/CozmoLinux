@@ -467,12 +467,14 @@ class CompanionVoz:
             self._na_base_efetivo()
             and os.environ.get("WAKE_BASE_VISUAL_ONLY", "1") == "1"
         ):
+            from cozmo_companion.core.motor_cozmo import olhos_keeper_ativo
             from cozmo_companion.display.rosto import solicitar_reacao_visual
 
             solicitar_reacao_visual("wake", frames=5)
             # Dizer apenas "Cozmo" não deve somar TTS ao stream OLED. Essa
             # sobreposição enche o UDP do firmware e termina em COZMO 01.
-            self._fila.enviar_anim(REACOES_WAKE, prioridade=False)
+            if not olhos_keeper_ativo():
+                self._fila.enviar_anim(REACOES_WAKE, prioridade=False)
             logger.info("Wake na base — reação somente visual")
             return
         na_carga = self._na_base_efetivo() and carregando(self.cli)
@@ -645,23 +647,27 @@ class CompanionVoz:
         self._vida.registrar_interacao(
             20.0, cli=self.cli, motivo="barulho", preso_na_base=self._base.preso_na_base
         )
-        pool = self._anim_director.pool(
-            set(self.cli.animation_groups.keys()), self._ctx_anim(), AnimIntent.SOUND
-        )
-        if pool:
-            self._fila.enviar_anim(pool, prioridade=False)
+        from cozmo_companion.core.motor_cozmo import olhos_keeper_ativo
+
+        na_base = self._na_base_efetivo()
+        if not (na_base and olhos_keeper_ativo()):
+            pool = self._anim_director.pool(
+                set(self.cli.animation_groups.keys()), self._ctx_anim(), AnimIntent.SOUND
+            )
+            if pool:
+                self._fila.enviar_anim(pool, prioridade=False)
         # "Repete" o barulho com um bipe curto do próprio alto-falante do Cozmo
         # (sem TTS/fala e sem depender do microfone do PC para o retorno) —
         # mais intenso quanto mais alto veio o som, tipo a florzinha que reage
         # a grito.
         limiar_intenso = float(os.environ.get("BARULHO_INTENSO_RMS", "2600"))
         tipo_som = "susto" if nivel >= limiar_intenso else "curioso"
-        if self._na_base_efetivo():
+        if na_base:
             from cozmo_companion.display.rosto import solicitar_reacao_visual
 
             solicitar_reacao_visual("sound", frames=5)
         self._tocar_som_reacao(tipo_som)
-        logger.info("Barulho na base" if self._na_base_efetivo() else "Barulho livre")
+        logger.info("Barulho na base" if na_base else "Barulho livre")
 
     def _reagir_latido(self, texto: str = "") -> None:
         agora = time.monotonic()

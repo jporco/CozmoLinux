@@ -1,6 +1,6 @@
-# CozmoLinux 3.1.0
+# CozmoLinux 3.2.0
 
-Run an **Anki Cozmo** robot from a Linux PC — no phone required. CozmoLinux 3.1.0 connects over Wi-Fi, keeps the robot on the charger, uses the original Cozmo animation/behavior resources, reacts to face, sound, touch and motion, shows notifications on the OLED, and supports voice wake word + optional local LLM chat (Ollama).
+Run an **Anki Cozmo** robot from a Linux PC — no phone required. CozmoLinux 3.2.0 connects over Wi-Fi, keeps the robot on the charger, uses the original Cozmo animation/behavior resources, reacts to face, sound, touch and motion, shows notifications on the OLED, and supports voice wake word + optional local LLM chat (Ollama).
 
 This release is focused on a reliable base mode: the original animation clips are sanitized before transmission so wheels, lift and body motion cannot be sent while docked. The free mode keeps the normal Cozmo behavior path.
 
@@ -68,17 +68,33 @@ PYTHONPATH=src .venv/bin/python -m cozmo_companion
 ```bash
 systemctl --user enable --now cozmo-companion.service
 systemctl --user enable --now cozmo-guardian.service
-journalctl --user -u cozmo-companion.service -f
+tail -f cozmo-companion.log
 ```
 
-**Volume:**
+**Terminal controls:**
 
 ```bash
-cozmo      # show volume
-cozmo +    # louder
-cozmo -    # quieter
-cozmo reboot  # restart session and wait for reconnection
+cozmo             # show configured volume
+cozmo +           # louder
+cozmo -           # quieter
+cozmo volume 50   # set volume in percent
+cozmo status      # service states and local heartbeat
+cozmo stop        # stop Guardian first, then Companion
+cozmo start       # start Companion, then Guardian
+cozmo reboot      # restart both and wait for a fresh healthy session
+cozmo help
 ```
+
+`cozmo stop` keeps both user services stopped for the current session without disabling their normal start at login/reboot. `cozmo start` uses the normal service startup; the robot may still be waiting for Wi-Fi, shown separately in `cozmo status`. Logs are in `cozmo-companion.log` and `guardian.log`.
+
+## What's new in 3.2.0
+
+- 13 varied petting reactions and 8 wake-up expressions, using motion inference rather than requiring head displacement.
+- Configurable night routine (22:00–07:00 by default), quiet naps and optional local sound effects.
+- Base movement safeguards, cached link monitoring, safer Guardian log maintenance, and `cozmo start/stop/status`.
+- Optional original sound effects: prepare your existing locally installed Cozmo assets with `python scripts/preparar-sons-locais.py` (requires `vgmstream-cli` and `ffmpeg`). Enable `COZMO_BASE_SOM_ANKI=1` in your own configuration and restart the companion. Audio files are not distributed; without them the OLED reactions remain available.
+
+See [night behaviour and safety](docs/vida-noturna.md).
 
 ## Features
 
@@ -135,9 +151,9 @@ MIT — see [LICENSE](LICENSE). Not affiliated with Anki or Digital Dream Labs.
 
 ## Português (Brasil)
 
-# CozmoLinux 3.1.0
+# CozmoLinux 3.2.0
 
-Controle um **Anki Cozmo** pelo Linux — **sem celular**. O CozmoLinux 3.1.0 conecta via Wi-Fi, mantém o robô na base carregando, usa os recursos originais de animação/comportamento do Cozmo, reage a câmera, som, toque e movimento, mostra notificações no OLED, toca bips curtos no **alto-falante do Cozmo** e aceita palavra de ativação + chat opcional com LLM local (Ollama).
+Controle um **Anki Cozmo** pelo Linux — **sem celular**. O CozmoLinux 3.2.0 conecta via Wi-Fi, mantém o robô na base carregando, usa os recursos originais de animação/comportamento do Cozmo, reage a câmera, som, toque e movimento, mostra notificações no OLED, toca bips curtos no **alto-falante do Cozmo** e aceita palavra de ativação + chat opcional com LLM local (Ollama).
 
 No modo base, os clips originais são sanitizados antes do envio: rodas, elevador e movimento do corpo nunca são transmitidos enquanto o robô está encaixado. No modo livre, o fluxo normal do Cozmo permanece disponível.
 
@@ -185,10 +201,33 @@ Edite `config.env` e defina **`COZMO_WIFI_SENHA`** (senha na etiqueta Wi-Fi do C
 ```bash
 ./conectar-cozmo.sh                    # conectar Wi-Fi
 PYTHONPATH=src .venv/bin/python -m cozmo_companion   # foreground
-systemctl --user enable --now cozmo-companion.service   # serviço
-cozmo +                                # volume
-cozmo reboot                           # reiniciar sessão e aguardar conexão
+systemctl --user enable --now cozmo-companion.service cozmo-guardian.service
 ```
+
+### Comandos do terminal
+
+```bash
+cozmo             # mostra volume configurado
+cozmo +           # aumenta volume
+cozmo -           # diminui volume
+cozmo volume 50   # define volume em porcentagem
+cozmo status      # estado dos serviços e heartbeat local
+cozmo stop        # para primeiro o Guardian, depois o Companion
+cozmo start       # inicia o Companion e o Guardian
+cozmo reboot      # reinicia ambos e aguarda nova sessão saudável
+cozmo help
+```
+
+O comando `cozmo stop` mantém os dois serviços parados nesta sessão; não desabilita a inicialização normal ao entrar no sistema novamente. `cozmo start` usa a partida normal dos serviços, preservando a política de base. Se o robô estiver desligado ou fora do Wi-Fi, o estado dos serviços e o da conexão são mostrados separadamente em `cozmo status`. Os logs estão em `cozmo-companion.log` e `guardian.log`.
+
+## Novidades da 3.2.0
+
+- 13 reações de carinho e 8 de despertar, com detecção por movimento físico e sem forçar a cabeça.
+- Rotina noturna configurável (22h–07h por padrão), cochilos e roncos discretos opcionais.
+- Trava da base reforçada, monitoramento de conexão em cache, manutenção dos logs e comandos `cozmo start/stop/status`.
+- Sons originais opcionais: use `python scripts/preparar-sons-locais.py` com os assets já disponíveis localmente (`vgmstream-cli` e `ffmpeg` necessários). Ative `COZMO_BASE_SOM_ANKI=1` no seu `config.env` e reinicie o Companion. Sem arquivos de áudio, as reações visuais permanecem disponíveis.
+
+Veja [comportamento noturno e segurança](docs/vida-noturna.md) e [visor da base](docs/visor-base.md).
 
 ## Recursos
 

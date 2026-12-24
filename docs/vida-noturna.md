@@ -1,0 +1,14 @@
+# Carinho e vida noturna
+- Modo BASE permanece travado por padrão. Toque, sons, OLED e mudanças de luz não liberam rodas. Apenas o botão arma o modo livre, e o contato físico com a base continua bloqueando deslocamento.
+- Cozmo não possui sensor capacitivo de toque na cabeça nesta integração. O carinho é inferido pela variação do ângulo da cabeça ou pelo padrão curto de aceleração física (RobotState, ~30 Hz). A telemetria real mostrou o ângulo constante com picos de aceleração durante o carinho. Movimentos e som do próprio programa são ignorados; não é preciso forçar a articulação.
+- 13 respostas de carinho variadas e 8 despertares, sem repetir as três últimas: alegria, curiosidade, brincadeira, surpresa e carinho calmo. Despertar tem oito variações independentes. Os olhos reagem pelo keeper OLED; os sons são efeitos originais locais, curtos e atenuados. Não inicia controlador de animações de 30fps na base.
+- A sondagem de rede usa RX UDP fresco e cache, com no máximo uma sonda em segundo plano. O processo permanece ativo o tempo inteiro.
+- 22h–07h (horário local, configurável): depois de uma pequena pausa, cochila por 30–50 minutos e alterna com 2–5 minutos acordado; toque/voz interrompe o cochilo e mantém acordado por um período. Roncos espaçados de 8–18 minutos, apenas com link saudável, na base, sem atividade concorrente. OLED, monitoramento e carga continuam ligados.
+- Repertório: 32 efeitos vocais originais adicionais locais (risadas, alegria, surpresa, curiosidade, soluço, empolgação, resmungos, suspiros e voz de despertar), além dos quatro efeitos anteriores e três roncos; sem repetir imediatamente o mesmo som. Sons de ronco: três efeitos originais já existentes no pacote local do Cozmo, convertidos para PCM 22050 Hz mono, sem distribuição dos arquivos. Ganho noturno de ronco 10%; interações noturnas 16%; durante o dia 48%. Se um asset não existir ou o link estiver instável, o rosto continua funcionando e o som é omitido.
+- Guardian: heartbeat, estados e rotação conservadora apenas dos dois logs do Cozmo. Os logs e a configuração real não são versionados.
+
+Variáveis: COZMO_NOITE, COZMO_NOITE_INICIO, COZMO_NOITE_FIM e intervalos COZMO_NOITE_*; CARINHO_BASE_HEAD_ONLY, CARINHO_BASE_ANG_MULT, CARINHO_BASE_COOLDOWN_S. Não elevar a força na cabeça nem desativar a trava de movimento para aumentar a sensibilidade.
+
+## Preparar os efeitos opcionais
+
+Com `vgmstream-cli` e `ffmpeg` já disponíveis no PATH, execute `python scripts/preparar-sons-locais.py`. O script usa apenas WEMs existentes no seu diretório local de recursos e conserva os WAVs já preparados; não baixa áudio. Ative `COZMO_BASE_SOM_ANKI=1` e, se desejar alternância de faces originais, `COZMO_BASE_OLHOS_ANKI=1` em seu próprio `config.env`. Reinicie o Companion para recarregar o cache. Os efeitos são opcionais e não fazem parte da distribuição.

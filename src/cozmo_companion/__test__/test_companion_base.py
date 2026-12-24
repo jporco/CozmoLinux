@@ -92,7 +92,9 @@ class TestCompanionBase(unittest.TestCase):
                         Companion._ao_carinho_cabeca(c)
         c._fila.enviar_sinal_tts.assert_not_called()
         c._fila.enviar_anim.assert_called_once()
-        reacao.assert_called_once_with("pet", frames=6)
+        self.assertEqual(reacao.call_count, 1)
+        self.assertTrue(reacao.call_args.args[0].startswith("pet_"))
+        self.assertEqual(reacao.call_args.kwargs["frames"], 5)
         manter.assert_not_called()
 
     def test_stt_idle_rms_na_base(self) -> None:

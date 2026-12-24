@@ -29,6 +29,10 @@ class TestMotorCozmo(unittest.TestCase):
     def setUp(self) -> None:
         import cozmo_companion.core.motor_cozmo as motor
 
+        base = patch("cozmo_companion.core.charger._oled_preso_na_base", True)
+        base.start()
+        self.addCleanup(base.stop)
+
         motor._charger_keeper_ativo = False
         motor._charger_slow_anim = False
         motor._charger_stream_sessao = False
@@ -348,7 +352,8 @@ class TestMotorCozmo(unittest.TestCase):
         ):
             with patch("cozmo_companion.core.motor_cozmo.rx_link_ok", return_value=True):
                 with patch("cozmo_companion.core.conexao.cozmo_alcanavel", return_value=True):
-                    modo_mesa_vivo(cli)
+                    with patch("cozmo_companion.core.charger.na_base_oled", return_value=False), patch("cozmo_companion.core.motor_cozmo.resetar_sessao_oled_base"):
+                        modo_mesa_vivo(cli)
         ac.enable_procedural_face.assert_called_once_with(False)
         ac.enable_animations.assert_called_once_with(True)
 
@@ -1136,6 +1141,11 @@ class TestMotorCozmo(unittest.TestCase):
 
 
 class TestOledAntiEstatico(unittest.TestCase):
+    def setUp(self) -> None:
+        base = patch("cozmo_companion.core.charger._oled_preso_na_base", True)
+        base.start()
+        self.addCleanup(base.stop)
+
     def test_oled_hz_reduz_por_fase(self) -> None:
         with patch.dict(
             os.environ,

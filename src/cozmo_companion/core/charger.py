@@ -504,6 +504,15 @@ class BaseGuard:
             return self._preso_na_base
         self._ultimo_toggle_botao = agora
 
+        if self._mesa_escolhida:
+            self._mesa_escolhida = False
+            self._botao_prioridade_ate = agora + float(os.environ.get("BASE_BOTAO_LOCK_S", "8"))
+            self.entrou_na_base(cli, silencioso=False)
+            salvar_modo_botao(preso_na_base=True, mesa_escolhida=False)
+            cli.stop_all_motors()
+            logger.info("Botão: modo MESA bloqueado — rodas travadas")
+            return True
+
         if self._preso_na_base:
             if self._no_contato_base(cli):
                 self._mesa_escolhida = True
@@ -534,7 +543,7 @@ class BaseGuard:
                 cli.cancel_anim()
             except Exception:
                 pass
-            logger.info("Botão: modo MESA — rodas liberadas")
+            logger.info("Botão: modo LIVRE — rodas liberadas")
             return False
         self._mesa_escolhida = False
         self._botao_prioridade_ate = agora + float(
@@ -549,7 +558,7 @@ class BaseGuard:
             run_id="post-fix",
         )
         cli.stop_all_motors()
-        logger.info("Botão: modo BASE — rodas travadas")
+        logger.info("Botão: modo MESA bloqueado — rodas travadas")
         return True
 
     def _no_contato_base(self, cli: pycozmo.Client) -> bool:
@@ -704,8 +713,6 @@ class BaseGuard:
                 and self._ticks_fora_base >= max(4, self.TICKS_SAIR // 8)
             ):
                 self.saiu_da_base(cli, motivo="botao")
-            elif modo_botao() and self._ticks_fora_base >= self.TICKS_SAIR // 4:
-                self._mesa_escolhida = False
             if not modo_botao():
                 v = self.voltagem_estavel(cli)
                 if self._preso_na_base and not self._pode_auto_sair(cli, v):

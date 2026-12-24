@@ -10,6 +10,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Callable
 
 from cozmo_companion.core import motor_cozmo as _motor
+from cozmo_companion.core.noite import ConfigNoite
 from cozmo_companion.core.motor_cozmo import parar_rodas_apos_anim_base
 from cozmo_companion.core.anims import (
     GRUPOS_ACORDAR_TOQUE,
@@ -146,6 +147,140 @@ class CicloVida:
         self._proxima_anim_descanso = 0.0
         self._tela_sono_ativa = False
         self._falando_ativo = False
+        # Noturno seguro: o keeper continua como único escritor OLED.
+        # Não usamos o modo de sono legado, que interrompe o keeper e troca o
+        # AnimationController/ppclip. Fase é lógica e as flags são apenas dados.
+        self._config_noite = ConfigNoite.carregar()
+        self._sono_noturno = False
+        self._noite_proxima = 0.0
+        self._noite_ronco_proximo = 0.0
+        self._noite_base_segura = False
+        self._noite_cli = None
+
+    @property
+    def noite_ativa(self) -> bool:
+        return self._config_noite.ativa()
+
+    @property
+    def sono_noturno_ativo(self) -> bool:
+        return self._sono_noturno
+
+    def _publicar_noite(self, cli: "pycozmo.Client | None") -> None:
+        if cli is None:
+            return
+        cli._cozmo_noite_ativa = self.noite_ativa
+        cli._cozmo_noite_dormindo = self._sono_noturno
+        if not self._sono_noturno:
+            cli._cozmo_noite_ronco_ate = 0.0
+
+    def _acordar_noite(
+        self, cli: "pycozmo.Client | None", *, agora: float, motivo: str,
+        segundos: float | None = None,
+    ) -> None:
+        estava = self._sono_noturno
+        self._sono_noturno = False
+        self.fase = Fase.ACORDADO
+        self._tela_sono_ativa = False
+        self._noite_ronco_proximo = 0.0
+        if segundos is not None:
+            self._interacao_ate = max(self._interacao_ate, agora + max(0.0, segundos))
+        self._noite_proxima = max(
+            self._interacao_ate,
+            agora + random.uniform(*self._config_noite.acordado),
+        )
+        self._publicar_noite(cli)
+        if estava:
+            logger.info("Noite: acordou (%s); keeper OLED preservado", motivo)
+
+    def _sair_sono_legado_noite(
+        self, cli: "pycozmo.Client", *, agora: float, motivo: str,
+        segundos: float | None = None,
+    ) -> None:
+        # Ao mudar de estratégia, apenas limpar flags/horários do modo antigo.
+        # O supervisor de OLED normal garante um único keeper; esta transição
+        # não chama handshake, reset, cancel_anim ou play_anim_group.
+        _motor.definir_modo_sono_oled(False)
+        _motor.desativar_sono_oled_texto()
+        self.tela.clarear()
+        cli._cozmo_noite_retomar_keeper = True
+        self._acordar_noite(cli, agora=agora, motivo=motivo, segundos=segundos)
+
+    def _iniciar_sono_noite(self, cli: "pycozmo.Client", agora: float) -> None:
+        self._sono_noturno = True
+        self.fase = Fase.DORMINDO
+        self._tela_sono_ativa = False
+        self._noite_proxima = agora + random.uniform(*self._config_noite.sono)
+        self._noite_ronco_proximo = agora + random.uniform(*self._config_noite.ronco)
+        cli._cozmo_noite_ronco_ate = 0.0
+        self._publicar_noite(cli)
+        logger.info("Noite: cochilo de ~%.0f min (keeper preservado)",
+                    (self._noite_proxima - agora) / 60)
+
+    def _tick_noite(
+        self, cli: "pycozmo.Client", *, agora: float, na_base: bool,
+        preso_na_base: bool, falando: bool, pode_cochilar: bool, movendo: bool,
+    ) -> bool:
+        """True suprime o ciclo diurno. Nenhum pacote é enviado por esta via."""
+        self._noite_cli = cli
+        ativa = self.noite_ativa
+        segura = na_base and preso_na_base and not movendo
+        self._noite_base_segura = segura and pode_cochilar and not falando
+        if not ativa or not segura:
+            if self._sono_noturno:
+                self._acordar_noite(
+                    cli, agora=agora, motivo="fim_horario" if not ativa else "fora_base_ou_movimento"
+                )
+                # Não entrar no ciclo diurno imediatamente após acordar.
+                self._agendar_acordado()
+            self._noite_proxima = 0.0
+            self._publicar_noite(cli)
+            return ativa and not self.em_sono
+
+        self._publicar_noite(cli)
+
+        # À virada da noite, eliminar o estado antigo antes de solicitar
+        # o primeiro cochilo seguro. O keeper não deve ficar suspenso pelo
+        # modo legado herdado de uma fase diurna/ambiente escuro.
+        if not self._sono_noturno and (
+            self.em_sono or _motor.modo_sono_oled_ativo() or _motor.sono_oled_texto_ativo()
+        ):
+            self._sair_sono_legado_noite(cli, agora=agora, motivo="transicao_noturna")
+            return True
+
+        if falando:
+            if self._sono_noturno:
+                self._acordar_noite(
+                    cli, agora=agora, motivo="voz", segundos=AWAKE_APOS_DESPERTAR
+                )
+            else:
+                self._interacao_ate = max(self._interacao_ate, agora + 25.0)
+            return True
+
+        if self._sono_noturno:
+            if not self._noite_base_segura:
+                cli._cozmo_noite_ronco_ate = 0.0
+            if agora < self._interacao_ate:
+                self._acordar_noite(cli, agora=agora, motivo="interacao")
+                return True
+            if agora >= self._noite_proxima:
+                self._acordar_noite(cli, agora=agora, motivo="fim_cochilo")
+                return True
+            if agora >= self._noite_ronco_proximo:
+                # Uma janela curta, consumida apenas pelo keeper (se existir
+                # o WAV original e estiver livre). Não acumular roncos.
+                self._noite_ronco_proximo = agora + random.uniform(*self._config_noite.ronco)
+                if self._config_noite.ronco_habilitado and self._noite_base_segura:
+                    cli._cozmo_noite_ronco_ate = agora + 5.0
+            return True
+
+        if not self._noite_base_segura or self.face.ativo:
+            self._noite_proxima = max(self._noite_proxima, agora + self._config_noite.entrada[0])
+            return True
+        if self._noite_proxima <= 0.0:
+            self._noite_proxima = agora + random.uniform(*self._config_noite.entrada)
+        if agora >= max(self._noite_proxima, self._interacao_ate):
+            self._iniciar_sono_noite(cli, agora)
+        return True
 
     @property
     def dormindo(self) -> bool:
@@ -196,6 +331,17 @@ class CicloVida:
         """Garante fase acordada e bloqueia novo sono por AWAKE_APOS_DESPERTAR (15 min)."""
         agora = time.monotonic()
         dur = _pausa_pos_despertar_s(segundos)
+        if self._sono_noturno:
+            self._acordar_noite(cli, agora=agora, motivo=motivo, segundos=dur)
+            return
+        if self.noite_ativa:
+            if self.em_sono:
+                self._sair_sono_legado_noite(
+                    cli, agora=agora, motivo=motivo, segundos=dur
+                )
+            else:
+                self._acordar_noite(cli, agora=agora, motivo=motivo, segundos=dur)
+            return
         estava_sono = self.em_sono
         self.fase = Fase.ACORDADO
         self._tela_sono_ativa = False
@@ -247,7 +393,7 @@ class CicloVida:
                 preso_na_base=preso_na_base,
                 animar=False,
             )
-            if os.environ.get("WAKE_CAMERA_BASE", "0") == "1":
+            if not self.noite_ativa and os.environ.get("WAKE_CAMERA_BASE", "0") == "1":
                 self.abrir_camera_curta(
                     cli,
                     float(os.environ.get("BASE_CAM_ON_S", "10")),
@@ -267,6 +413,10 @@ class CicloVida:
         agora = time.monotonic()
         self._interacao_ate = max(self._interacao_ate, agora + dur)
         self._proxima_fase = max(self._proxima_fase, self._interacao_ate)
+        if self._sono_noturno:
+            cliente = cli if cli is not None else self._noite_cli
+            self._acordar_noite(cliente, agora=agora, motivo=motivo, segundos=dur)
+            return
         if self.fase == Fase.DORMINDO and cli is None:
             return
         if self.fase != Fase.ACORDADO:
@@ -610,6 +760,18 @@ class CicloVida:
 
     def cochilar(self, cli: "pycozmo.Client", *, preso_na_base: bool = True) -> None:
         """Cochilo sob pedido (voz, LLM ou espírito)."""
+        if self._sono_noturno:
+            return  # já cochilando, sem disparar reentrada no keeper
+        if self.noite_ativa:
+            agora = time.monotonic()
+            if self.em_sono:
+                self._sair_sono_legado_noite(cli, agora=agora, motivo="pedido_noturno")
+            elif (
+                preso_na_base and self._noite_base_segura and not self.face.ativo
+                and agora >= self._interacao_ate
+            ):
+                self._iniciar_sono_noite(cli, agora)
+            return
         if self.dormindo:
             self._reforcar_sono(cli)
             return
@@ -650,8 +812,18 @@ class CicloVida:
         falando: bool,
         pode_animar: bool,
         pode_camera: bool = True,
+        pode_cochilar: bool = False,
+        movendo: bool = False,
     ) -> None:
         agora = time.monotonic()
+
+        if self._tick_noite(
+            cli, agora=agora, na_base=na_base, preso_na_base=preso_na_base,
+            falando=falando,
+            pode_cochilar=pode_cochilar,
+            movendo=movendo,
+        ):
+            return
 
         if not na_base:
             if self.dormindo:

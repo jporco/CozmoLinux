@@ -111,6 +111,21 @@ def aplicar_notificacao(
         return False
 
     na_base = host._na_base_efetivo()
+    if os.environ.get("COZMO_NOTIF_ICONE", "0") == "1":
+        # Sem acordar, texto, leitura do corpo ou fila de som do KDE.
+        from cozmo_companion.display.icones import quadros_icone, tipo_icone
+
+        cartoes = getattr(host.cli, "_cozmo_cartoes_base", None)
+        if (not na_base or cartoes is None or host._vida.dormindo is True
+            or getattr(host._vida, "em_sono", False) is True):
+            return False
+        tipo = tipo_icone(notif.app, notif.icone)
+        if not cartoes.pedir(quadros_icone(tipo), "ícone " + tipo, agora, prioridade=3):
+            return False
+        host._ultima_notif = agora
+        host._ultima_notif_app = (notif.app or "").strip()
+        host._ultima_notif_titulo = ""
+        return True
 
     rx_pause = float(os.environ.get("NOTIF_RX_PAUSE_S", "18"))
     mon = getattr(host, "_monitor_rx", None)

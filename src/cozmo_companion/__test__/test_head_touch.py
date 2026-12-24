@@ -90,3 +90,34 @@ class TestHeadPet(unittest.TestCase):
 if __name__ == "__main__":
     os.environ.setdefault("PYTHONPATH", "src")
     unittest.main()
+
+
+def test_base_detecta_movimento_pequeno_acumulado_sem_agitar_o_corpo(monkeypatch):
+    monkeypatch.setenv("CARINHO_BASE_AND", "0")
+    monkeypatch.setenv("CARINHO_BASE_ANG_MULT", "0.85")
+    janela = iter((50, 50.1, 50.2))
+    tempo = [50]
+    monkeypatch.setattr("cozmo_companion.core.head_touch.time.monotonic", lambda: tempo[0])
+    acao = MagicMock()
+    d = HeadPetDetector(acao)
+    cli = MagicMock(robot_picked_up=False)
+    cli.accel.x, cli.accel.y, cli.accel.z = 0, 0, 9.8
+    for pos in (0.20, 0.225, 0.255):
+        tempo[0] = next(janela)
+        cli.head_angle.radians = pos
+        d.update(cli, preso_na_base=True)
+    acao.assert_called_once()
+
+
+def test_base_head_only_nao_dispara_com_vibracao_da_mesa(monkeypatch):
+    monkeypatch.setenv("CARINHO_BASE_AND", "0")
+    monkeypatch.setenv("CARINHO_BASE_HEAD_ONLY", "1")
+    acao = MagicMock()
+    d = HeadPetDetector(acao)
+    cli = MagicMock(robot_picked_up=False)
+    cli.head_angle.radians = 0.2
+    cli.accel.x, cli.accel.y, cli.accel.z = 0, 0, 9.8
+    d.update(cli, preso_na_base=True)
+    cli.accel.x = 900
+    d.update(cli, preso_na_base=True)
+    acao.assert_not_called()

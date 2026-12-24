@@ -59,7 +59,7 @@ def main() -> int:
     args = parser.parse_args()
 
     root = Path(args.root)
-    log_path = Path(args.log or root / "cozmo-companheiro.log")
+    log_path = Path(args.log or root / "cozmo-companion.log")
     guardian_log = root / "guardian.log"
 
     _configurar_logging(verbose=args.verbose, guardian_log=guardian_log)

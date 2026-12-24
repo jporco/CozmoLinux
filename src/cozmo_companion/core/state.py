@@ -52,7 +52,8 @@ class SafetyState:
 def decide_state(s: HardwareSnapshot) -> SafetyState:
     """Define contrato único: base física nunca usa rodas/lift."""
 
-    effective_base = s.button_base or s.physical_base
+    # Perda de contato/sensor não constitui autorização para usar as rodas.
+    effective_base = s.button_base or s.physical_base or not s.free_requested
     if s.recovering or not s.rx_ok:
         mode = CozmoMode.RECOVERY
     elif s.quiet:
@@ -70,6 +71,7 @@ def decide_state(s: HardwareSnapshot) -> SafetyState:
         mode == CozmoMode.FREE_EXPLORE
         and not effective_base
         and not s.picked_up
+        and not s.sleeping
         and s.rx_ok
     )
     camera_allowed = s.rx_ok and mode not in (CozmoMode.RECOVERY, CozmoMode.QUIET)

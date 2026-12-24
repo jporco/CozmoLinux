@@ -6,8 +6,11 @@ import json
 import logging
 import os
 import subprocess
+import threading
 import time
+import weakref
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 
 from cozmo_companion.core.config import network_tuning
@@ -65,6 +68,8 @@ def wlan0_estado() -> tuple[str, str]:
                 estado = linha.split(":", 1)[1].strip().lower()
             elif linha.startswith("GENERAL.CONNECTION:"):
                 conexao = linha.split(":", 1)[1].strip()
+        if estado:
+            _cache_rede_cozmo.observar_wifi(estado, conexao)
         return estado, conexao
     except (OSError, subprocess.TimeoutExpired):
         return "", ""
@@ -112,6 +117,7 @@ def liberar_wlan0_cozmo() -> bool:
     """Desconecta wlan0 preso em Cozmo_* sem carrier."""
     if not wlan0_preso_cozmo():
         return False
+    _cache_rede_cozmo.iniciar_mudanca_wifi()
     try:
         subprocess.run(
             ["nmcli", "dev", "disconnect", _iface_wifi()],
@@ -123,35 +129,240 @@ def liberar_wlan0_cozmo() -> bool:
     except (OSError, subprocess.TimeoutExpired) as exc:
         logger.warning("Falha ao liberar wlan0: %s", exc)
         return False
+    finally:
+        _cache_rede_cozmo.terminar_mudanca_wifi()
 
 
 def nunca_desconectar_wifi() -> bool:
     return os.environ.get("COZMO_NEVER_DISCONNECT", "1") == "1"
 
 
-def cozmo_alcanavel() -> bool:
-    if not cozmo_rota_ap():
-        return False
+def _ping_rota_confirmada() -> bool:
+    """Sonda ICMP após confirmar a rota direta; não chama o comando ip novamente."""
     # Firmware do Cozmo dorme o rádio quando o tráfego é esparso: a 1ª resposta
     # pode levar centenas de ms a ~1s. -W2 dava falso "offline"/wifi=FAIL e disparava
     # recuperação à toa. 2 tentativas com timeout maior tolera o wake do rádio.
-    timeout_s = os.environ.get("COZMO_PING_TIMEOUT_S", "4")
+    timeout_s = f'{min(10.0, _intervalo_rede("COZMO_PING_TIMEOUT_S", 4.0, 0.1)):g}'
+    for _ in range(2):
+        try:
+            r = subprocess.run(
+                ["ping", "-c1", "-W", timeout_s, ROBOT_IP],
+                capture_output=True,
+                timeout=float(timeout_s) + 1.5,
+            )
+            if r.returncode == 0:
+                return True
+        except subprocess.TimeoutExpired:
+            continue
+        except OSError:
+            return False
+    return False
+
+
+@dataclass(frozen=True)
+class EstadoRedeCozmo:
+    """Observação barata do link; None significa desconhecido, não offline."""
+
+    online: bool | None
+    rota_ap: bool | None
+    ping_wifi: bool | None
+    rx_recente: bool
+    sondando: bool
+
+
+class _CacheRedeCozmo:
+    """Uma sonda em andamento no máximo; sem fila ou thread na importação."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._chave: tuple[str, str] | None = None
+        self._geracao = 0
+        self._versao = 0
+        self._rodando = False
+        self._mudancas_wifi = 0
+        self._wifi_observado: tuple[str, str] | None = None
+        self._resultado: tuple[bool, bool | None, float] | None = None
+        self._proxima = 0.0
+        self._rx_cli: weakref.ReferenceType | None = None
+        self._rx_thread: weakref.ReferenceType | None = None
+        self._rx_total = 0
+        self._rx_em: float | None = None
+
+    def _invalidar_com_lock(self) -> None:
+        self._geracao += 1
+        self._resultado = None
+        self._proxima = 0.0
+        self._rx_cli = None
+        self._rx_thread = None
+        self._rx_total = 0
+        self._rx_em = None
+
+    def invalidar(self) -> None:
+        with self._lock:
+            self._invalidar_com_lock()
+
+    def iniciar_mudanca_wifi(self) -> None:
+        with self._lock:
+            self._mudancas_wifi += 1
+            self._invalidar_com_lock()
+
+    def terminar_mudanca_wifi(self) -> None:
+        with self._lock:
+            self._mudancas_wifi = max(0, self._mudancas_wifi - 1)
+            self._invalidar_com_lock()
+
+    def observar_wifi(self, estado: str, conexao: str) -> None:
+        with self._lock:
+            self._conferir_chave()
+            atual = (estado, conexao)
+            if self._wifi_observado is not None and self._wifi_observado != atual:
+                self._invalidar_com_lock()
+            self._wifi_observado = atual
+
+    def _conferir_chave(self) -> None:
+        chave = (ROBOT_IP, _iface_wifi())
+        if chave != self._chave:
+            self._invalidar_com_lock()
+            self._chave = chave
+            self._wifi_observado = None
+
+    def _rx_fresco(self, cli, agora: float) -> bool:
+        if cli is None:
+            return False
+        try:
+            conn = cli.conn
+            recv = conn.recv_thread
+            total = recv.received_frames
+            if int(conn.state) != 3 or not isinstance(total, int) or total < 0:
+                self._rx_cli = None
+                self._rx_thread = None
+                self._rx_em = None
+                return False
+            mesmo = (
+                self._rx_cli is not None and self._rx_cli() is cli
+                and self._rx_thread is not None and self._rx_thread() is recv
+            )
+            if not mesmo or total < self._rx_total:
+                # Primeiro contador observado ou sessão reiniciada é baseline,
+                # não prova de que algum pacote chegou recentemente.
+                self._rx_cli = weakref.ref(cli)
+                self._rx_thread = weakref.ref(recv)
+                self._rx_em = None
+            elif total > self._rx_total:
+                self._rx_em = agora
+            self._rx_total = total
+            return (
+                self._rx_em is not None
+                and 0 <= agora - self._rx_em <= _intervalo_rede("COZMO_REDE_RX_FRESCO_S", 5.0, 1.0)
+            )
+        except (AttributeError, TypeError, ValueError, ReferenceError):
+            return False
+
+    def _sonda(self, geracao: int, versao: int) -> None:
+        resultado = None
+        try:
+            rota = cozmo_rota_ap()
+            ping = _ping_rota_confirmada() if rota else None
+            resultado = (rota, ping, time.monotonic())
+        except Exception:
+            # Falha inesperada na sonda não é evidência de link offline.
+            logger.debug("Falha na sonda em segundo plano do Cozmo.", exc_info=True)
+        finally:
+            with self._lock:
+                try:
+                    self._conferir_chave()
+                    if geracao == self._geracao and versao == self._versao:
+                        self._resultado = resultado
+                        self._proxima = time.monotonic() + _intervalo_rede(
+                            "COZMO_REDE_STATUS_CACHE_S", 10.0, 5.0
+                        )
+                finally:
+                    self._rodando = False
+
+    def token_forcado(self) -> tuple[int, int]:
+        with self._lock:
+            self._conferir_chave()
+            self._versao += 1
+            return self._geracao, self._versao
+
+    def publicar_forcado(
+        self, token: tuple[int, int], rota: bool, ping: bool | None
+    ) -> None:
+        with self._lock:
+            self._conferir_chave()
+            if token != (self._geracao, self._versao):
+                return
+            agora = time.monotonic()
+            self._resultado = (rota, ping, agora)
+            self._proxima = agora + _intervalo_rede("COZMO_REDE_STATUS_CACHE_S", 10.0, 5.0)
+
+    def status(self, cli=None, *, rx_recente: bool = False) -> EstadoRedeCozmo:
+        with self._lock:
+            self._conferir_chave()
+            agora = time.monotonic()
+            fresco = self._rx_fresco(cli, agora) or rx_recente
+            rota, ping = None, None
+            ttl = _intervalo_rede("COZMO_REDE_STATUS_CACHE_S", 10.0, 5.0)
+            if self._resultado is not None:
+                r, p, quando = self._resultado
+                if 0 <= agora - quando < ttl:
+                    rota, ping = r, p
+            if (
+                not fresco and rota is None and not self._rodando
+                and not self._mudancas_wifi and agora >= self._proxima
+            ):
+                self._rodando = True
+                self._versao += 1
+                t = threading.Thread(
+                    target=self._sonda,
+                    args=(self._geracao, self._versao),
+                    name="cozmo-rede-probe",
+                    daemon=True,
+                )
+                try:
+                    t.start()
+                except RuntimeError:
+                    self._rodando = False
+                    self._proxima = agora + ttl
+            online = True if fresco else (False if rota is False else ping)
+            return EstadoRedeCozmo(
+                online=online, rota_ap=rota, ping_wifi=ping,
+                rx_recente=fresco, sondando=self._rodando,
+            )
+
+
+def _intervalo_rede(nome: str, padrao: float, minimo: float) -> float:
     try:
-        r = subprocess.run(
-            ["ping", "-c1", "-W", timeout_s, ROBOT_IP],
-            capture_output=True,
-            timeout=float(timeout_s) + 1.5,
-        )
-        if r.returncode == 0:
-            return True
-        r2 = subprocess.run(
-            ["ping", "-c1", "-W", timeout_s, ROBOT_IP],
-            capture_output=True,
-            timeout=float(timeout_s) + 1.5,
-        )
-        return r2.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+        valor = float(os.environ.get(nome, str(padrao)))
+        return max(minimo, valor) if 0 < valor < float("inf") else padrao
+    except ValueError:
+        return padrao
+
+
+_cache_rede_cozmo = _CacheRedeCozmo()
+
+
+def status_rede_cozmo(cli=None, *, rx_recente: bool = False) -> EstadoRedeCozmo:
+    """Status não bloqueante para ticks; RX incrementado tem prioridade.
+
+    Sem observação recente, agenda uma sonda limitada em segundo plano e
+    retorna online=None. Passe rx_recente=True só com incremento RX comprovado.
+    """
+    return _cache_rede_cozmo.status(cli, rx_recente=rx_recente)
+
+
+def invalidar_status_rede_cozmo() -> None:
+    """Descarta respostas anteriores a mudança de Wi-Fi/rota ou nova sessão."""
+    _cache_rede_cozmo.invalidar()
+
+
+def cozmo_alcanavel() -> bool:
+    """Verificação síncrona explícita para conexão/recuperação, sem cache."""
+    token = _cache_rede_cozmo.token_forcado()
+    rota = cozmo_rota_ap()
+    ping = _ping_rota_confirmada() if rota else None
+    _cache_rede_cozmo.publicar_forcado(token, rota, ping)
+    return rota and ping is True
 
 
 def permitir_reset_udp_cozmo01() -> bool:
@@ -296,15 +507,20 @@ def reconectar_wifi(*, forcado: bool = False) -> bool:
     env = os.environ.copy()
     if wifi_modo_seguro():
         env["COZMO_WIFI_SAFE"] = "1"
+    _cache_rede_cozmo.iniciar_mudanca_wifi()
     try:
-        proc = subprocess.run(
-            ["/bin/bash", str(script)],
-            capture_output=True,
-            text=True,
-            timeout=18,
-            cwd=str(ROOT),
-            env=env,
-        )
+        try:
+            proc = subprocess.run(
+                ["/bin/bash", str(script)],
+                capture_output=True,
+                text=True,
+                timeout=18,
+                cwd=str(ROOT),
+                env=env,
+            )
+        finally:
+            # Não reaproveita resultado de sonda iniciada antes/durante o script.
+            _cache_rede_cozmo.terminar_mudanca_wifi()
         out = (proc.stdout or "") + (proc.stderr or "")
         if proc.returncode == 0 and cozmo_alcanavel():
             logger.info("Wi-Fi Cozmo reconectado.")
@@ -367,7 +583,7 @@ def conexao_ok(cli) -> bool:
 
 def sessao_pycozmo_ativa(cli) -> bool:
     """UDP + RX recente — sem isso o robô fica na tela COZMO_xxxx (setup Wi‑Fi)."""
-    if not cozmo_alcanavel():
+    if status_rede_cozmo(cli).online is not True:
         return False
     if not socket_conectado(cli):
         return False
@@ -379,7 +595,7 @@ def avisar_modo_wifi_setup(cli, *, debounce_s: float = 120.0) -> bool:
     global _ultimo_aviso_wifi_setup
     if sessao_pycozmo_ativa(cli):
         return False
-    if not cozmo_alcanavel():
+    if status_rede_cozmo(cli).online is not True:
         return False
     agora = time.monotonic()
     if agora - _ultimo_aviso_wifi_setup < debounce_s:
@@ -403,9 +619,13 @@ def diagnostico(cli) -> dict:
     conn = getattr(cli, "conn", None)
     recv = getattr(conn, "recv_thread", None) if conn else None
     send = getattr(conn, "send_thread", None) if conn else None
+    rede = status_rede_cozmo(cli)
     return {
         "estado": nome_estado(cli),
-        "ping_wifi": cozmo_alcanavel(),
+        "ping_wifi": rede.ping_wifi,
+        "rede_online": rede.online,
+        "rota_ap": rede.rota_ap,
+        "rx_recente": rede.rx_recente,
         "bateria_v": getattr(cli, "battery_voltage", 0.0),
         "status": hex(getattr(cli, "robot_status", 0)),
         "recv_frames": getattr(recv, "received_frames", 0) if recv else 0,
@@ -424,7 +644,12 @@ def log_diagnostico(cli, *, nivel: int = logging.INFO) -> dict:
         "Sessão Cozmo: estado=%s ping=%s %.2fV status=%s "
         "udp rx=%d tx=%d desc=%d ratio=%.1f",
         d["estado"],
-        "OK" if d["ping_wifi"] else "FAIL",
+        (
+            "OK" if d["ping_wifi"] is True
+            else "RX" if d.get("rx_recente")
+            else "FAIL" if d.get("rede_online") is False
+            else "PENDENTE"
+        ),
         d["bateria_v"],
         d["status"],
         d["recv_frames"],
@@ -501,6 +726,8 @@ def udp_saturado(cli, limite: float | None = None) -> bool:
 
 def gravar_saude(cli, *, extra: dict | None = None) -> None:
     """Snapshot para QA automático (data/cozmo-saude.json)."""
+    from pycozmo import robot
+
     try:
         d = diagnostico(cli)
         path = health_file()
@@ -514,6 +741,14 @@ def gravar_saude(cli, *, extra: dict | None = None) -> None:
             ),
             "bateria_v": round(d["bateria_v"], 2),
             "estado": d["estado"],
+            "rodas_mmps": {
+                "esquerda": round(cli.left_wheel_speed.mmps, 2),
+                "direita": round(cli.right_wheel_speed.mmps, 2),
+            },
+            "rodas_em_movimento": bool(
+                cli.robot_status & robot.RobotStatusFlag.ARE_WHEELS_MOVING
+            ),
+            "rodas_pico_mmps": round(cli.__dict__.get("_cozmo_rodas_pico_mmps", 0.0), 2),
         }
         if extra:
             payload.update(extra)
@@ -613,14 +848,14 @@ def _ppclip_sessao_viva(cli) -> bool:
         from cozmo_companion.core.motor_cozmo import ppclip_base_ativo
     except Exception:
         return False
-    if not ppclip_base_ativo(cli) or not cozmo_alcanavel():
+    if not ppclip_base_ativo(cli) or status_rede_cozmo(cli).online is not True:
         return False
     return sessao_pycozmo_ativa(cli)
 
 
 def _base_ping_protegido(cli) -> bool:
     """Base 100% + ping OK >120s: drx=0 na janela ≠ link morto (≠ COZMO 01 stall)."""
-    if not cozmo_alcanavel():
+    if status_rede_cozmo(cli).online is not True:
         return False
     try:
         from cozmo_companion.core.motor_cozmo import (
@@ -694,6 +929,13 @@ class MonitorRx:
         tx_delta = tx - self._tx
         rx_parado_s = agora - self._rx_em
 
+        # Diagnóstico de produção já traz o estado tri-state do cache;
+        # compatibilidade com consumidores antigos que fornecem diagnósticos
+        # próprios sem a chave (não ocorre no loop normal).
+        rede_online = d.get("rede_online")
+        if "rede_online" not in d and rx_parado_s >= max(dead_s, 1.0):
+            rede_online = cozmo_alcanavel()
+
         # Um contador RX acumulado grande não torna a sessão saudável. Antes,
         # a razão histórica tx/rx podia ficar baixa para sempre e mascarava um
         # AP ainda associado, mas sem ARP/UDP: o keeper continuava escrevendo
@@ -704,13 +946,13 @@ class MonitorRx:
         if (
             rx == self._rx
             and rx_parado_s >= max(dead_s, hard_dead_s)
-            and not cozmo_alcanavel()
+            and rede_online is False
         ):
             return False
 
         if (
             ppclip
-            and cozmo_alcanavel()
+            and rede_online is not False
             and rx_parado_s < ppclip_stall_s
             and tx_delta < tx_idle_pp
         ):
@@ -722,7 +964,7 @@ class MonitorRx:
             rx == self._rx
             and tx_delta >= tx_sat
             and rx_parado_s >= dead_s
-            and not (ppclip and cozmo_alcanavel() and tx_delta < tx_idle_pp)
+            and not (ppclip and rede_online is not False and tx_delta < tx_idle_pp)
         ):
             return False
 
@@ -983,6 +1225,13 @@ def abrir_cliente(
         protocol_log_level=protocol_log_level,
         robot_log_level=robot_log_level,
     )
+    # Estes loggers já têm o StreamHandler do PyCozmo. Não repetir no root,
+    # cujo stderr também é gravado no mesmo arquivo pelo serviço.
+    for _lg in (
+        pycozmo.logger, pycozmo.logger_protocol, pycozmo.logger_robot,
+        pycozmo.logger_reaction, pycozmo.logger_behavior, pycozmo.logger_animation,
+    ):
+        _lg.propagate = False
     timeout = float(os.environ.get("COZMO_CONNECT_TIMEOUT", "30"))
     tentativas = int(os.environ.get("COZMO_CONNECT_TRIES", "5"))
     pausa = float(os.environ.get("COZMO_CONNECT_PAUSE_S", "5"))

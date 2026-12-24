@@ -88,10 +88,12 @@ class FaceWatch:
         self._prev_motion_frame: np.ndarray | None = None
         self._motion_hits = 0
         self._frames_janela = 0
+        self._imagens_recebidas = 0
         self._ultimo_face_lost_emit = 0.0
         self._obstaculo_ativo = False
         self._obstaculo_bloqueado = False
         self._obstaculo_check_em = 0.0
+        self._corpo_permitido = True
 
         if _CV2:
             path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
@@ -159,6 +161,10 @@ class FaceWatch:
             self._obstaculo_bloqueado = False
 
     @property
+    def caminho_observado(self) -> bool:
+        return self.ativo and self._obstaculo_ativo and time.monotonic() - self._obstaculo_check_em <= OBST_VALID_S
+
+    @property
     def caminho_bloqueado(self) -> bool:
         """Best-effort — sem checagem recente, assume livre (falha aberta)."""
         if time.monotonic() - self._obstaculo_check_em > OBST_VALID_S:
@@ -224,8 +230,13 @@ class FaceWatch:
         self._lock_rosto = False
         return True
 
-    def tick(self, permitido: bool = True) -> None:
-        if not self.ativo or not permitido:
+    def tick(self, permitido: bool = True, *, corpo_permitido: bool = True) -> None:
+        self._corpo_permitido = corpo_permitido
+        if not self.ativo:
+            return
+        if not permitido:
+            if self._obstaculo_ativo:
+                self._processar_fila_imagem(luz_apenas=True)
             return
 
         agora = time.monotonic()
@@ -241,9 +252,9 @@ class FaceWatch:
 
         if self._busca_ativa and agora >= self._busca_ate:
             self._busca_ativa = False
-            self.desligar()
+            if not self._obstaculo_ativo:
+                self.desligar()
             logger.debug("Busca de rosto encerrada.")
-            return
 
         self._processar_fila_imagem()
 
@@ -268,6 +279,8 @@ class FaceWatch:
                 self._ultimo_scan = agora
 
     def _parar_corpo(self) -> None:
+        if self._corpo_desde <= 0:
+            return
         try:
             self.cli.stop_all_motors()
         except Exception:
@@ -300,7 +313,7 @@ class FaceWatch:
             self._ultimo_head = agora
 
         # Corpo só se FACE_CORPO_MESA=1 (desligado por padrão).
-        if self._na_base or em_base(self.cli) or not FACE_CORPO_MESA:
+        if self._na_base or em_base(self.cli) or not FACE_CORPO_MESA or not getattr(self, "_corpo_permitido", True):
             return
 
         if self._corpo_desde > 0 and agora - self._corpo_desde > FACE_BODY_MAX_S:
@@ -330,6 +343,7 @@ class FaceWatch:
         """Só enfileira — OpenCV NÃO pode rodar na thread UDP (mata ping → COZMO 01)."""
         if not self.ativo:
             return
+        self._imagens_recebidas += 1
         if not self._busca_ativa and self._amostra_luz_ate <= 0 and not self._obstaculo_ativo:
             return
         try:
@@ -352,6 +366,8 @@ class FaceWatch:
             intervalo = OBST_FRAME_S
         else:
             intervalo = self._intervalo_efetivo
+        if self._obstaculo_ativo:
+            intervalo = min(intervalo, OBST_FRAME_S)
         if agora - self._ultimo_frame < intervalo:
             return
         try:

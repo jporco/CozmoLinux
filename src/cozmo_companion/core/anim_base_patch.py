@@ -41,6 +41,21 @@ _TIPOS_PACOTE_SEM_RODAS = (
     protocol_encoder.SetLiftHeight,
 )
 
+# No modo livre, somente o explorador controla o deslocamento. Os clips ainda
+# podem mover cabeça/lift e emitir olhos/som, sem iniciar giros internos rápidos.
+_TIPOS_DESLOCAMENTO = (
+    protocol_encoder.DriveWheels,
+    protocol_encoder.TurnInPlaceAtSpeed,
+    protocol_encoder.AnimBody,
+    protocol_encoder.TurnInPlace,
+    protocol_encoder.RecordHeading,
+    protocol_encoder.TurnToRecordedHeading,
+    protocol_encoder.AppendPathSegLine,
+    protocol_encoder.AppendPathSegArc,
+    protocol_encoder.AppendPathSegPointTurn,
+    protocol_encoder.ExecutePath,
+)
+
 # Cabeça: só micro-movimento (graus) — evita “bater” / sair da base.
 _HEAD_MAX_DEG = float(os.environ.get("COZMO_BASE_HEAD_MAX_DEG", "6"))
 
@@ -128,6 +143,16 @@ def ppclip_tem_frame_oled(pp: pycozmo_anim.PreprocessedClip) -> bool:
                 if img and img != b"\x3f\x3f":
                     return True
     return False
+
+
+def ppclip_sem_deslocamento(
+    pp: pycozmo_anim.PreprocessedClip,
+) -> pycozmo_anim.PreprocessedClip:
+    """Preserva a duração e os gestos; remove o controle de rodas dos clips."""
+    return pycozmo_anim.PreprocessedClip({
+        t_ms: [pkt for pkt in pacotes if not isinstance(pkt, _TIPOS_DESLOCAMENTO)]
+        for t_ms, pacotes in pp.keyframes.items()
+    })
 
 
 def ppclip_total_frames_oled(pp: pycozmo_anim.PreprocessedClip) -> int:
@@ -249,23 +274,53 @@ def instalar_play_anim_sem_rodas_na_base(
         instalar_anim_id_seguro(cli)
         return
 
-    orig_play = cli.play_anim
-    orig_group = cli.play_anim_group
     core_ppclip = cli._cozmo_ppclip_core  # type: ignore[attr-defined]
+    invalidos: set[str] = set()
+
+    def play_clip_livre(name: str) -> bool:
+        if name in invalidos:
+            return False
+        try:
+            if name not in cli._ppclips:
+                if name not in cli._clips:
+                    cli._load_clips(cli._clip_metadata[name].fspec)
+                cli._ppclips[name] = pycozmo_anim.PreprocessedClip.from_anim_clip(cli._clips[name])
+            pp = cli._ppclips[name]
+        except (KeyError, ValueError, AssertionError) as exc:
+            invalidos.add(name)
+            logger.warning("Clip %s inválido — retirado da seleção: %s", name, exc)
+            return False
+        cli.play_anim_ppclip(pp)
+        return True
+
+    def play_grupo_livre(name: str) -> bool:
+        grupo = cli.animation_groups.get(name)
+        if not grupo:
+            return False
+        membros = [m for m in grupo.members if m.name not in invalidos]
+        while membros:
+            pesos = [m.weight for m in membros]
+            membro = random.choices(membros, weights=pesos if sum(pesos) else None, k=1)[0]
+            if play_clip_livre(membro.name):
+                return True
+            membros.remove(membro)
+        return False
 
     def play_anim_patch(name: str) -> None:
         if preso_na_base_fn() or _na_base_anim(cli):
             if not play_clip_sem_rodas_na_base(cli, name):
                 play_grupo_sem_rodas_na_base(cli, "IdleOnCharger")
             return
-        orig_play(name)
+        if not play_clip_livre(name):
+            play_grupo_livre("NeutralFace")
 
     def play_group_patch(anim_group_name: str) -> None:
         if preso_na_base_fn() or _na_base_anim(cli):
             if not play_grupo_sem_rodas_na_base(cli, anim_group_name):
                 play_grupo_sem_rodas_na_base(cli, "IdleOnCharger")
             return
-        orig_group(anim_group_name)
+        if not play_grupo_livre(anim_group_name):
+            play_grupo_livre("NeutralFace")
 
     def play_ppclip_patch(pp: pycozmo_anim.PreprocessedClip) -> None:
         if preso_na_base_fn() or _na_base_anim(cli):
@@ -273,7 +328,7 @@ def instalar_play_anim_sem_rodas_na_base(
             if ppclip_tem_frame_oled(pp2):
                 core_ppclip(pp2)
             return
-        core_ppclip(pp)
+        core_ppclip(ppclip_sem_deslocamento(pp))
 
     cli.play_anim = play_anim_patch  # type: ignore[method-assign]
     cli.play_anim_group = play_group_patch  # type: ignore[method-assign]

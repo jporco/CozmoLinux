@@ -100,6 +100,10 @@ def ajustar_oled_fase_link(cli: "pycozmo.Client", fase: str) -> bool:
     Downgrade é imediato. Upgrade espera estabilidade para evitar alternância
     ppclip↔keeper a cada janela do governador.
     """
+    from cozmo_companion.core.charger import na_base_oled
+
+    if not na_base_oled(cli):
+        return False
     global _oled_fase_observada, _oled_fase_aplicada, _oled_fase_observada_desde
     fase = fase if fase in ("verde", "amarelo", "laranja", "vermelho") else "verde"
     agora = time.monotonic()
@@ -1168,6 +1172,10 @@ def entrar_sono_base_oled(cli: "pycozmo.Client") -> bool:
 
 def variar_clip_base_oled(cli: "pycozmo.Client", *, forcado: bool = False) -> bool:
     """Troca o clip na base — pool amplo, anti-repetição, sem mexer nas rodas."""
+    from cozmo_companion.core.charger import na_base_oled
+
+    if not na_base_oled(cli):
+        return False
     global _charger_oled_nome, _ultimo_variar_clip, _ultimos_clips_base
     global _charger_stream_sessao, _charger_keeper_ativo
     if modo_sono_oled_ativo() or _sono_oled_texto_ativo:
@@ -1417,17 +1425,19 @@ def instalar_guard_cancel_anim_base(cli: "pycozmo.Client") -> None:
 
 
 def instalar_guard_anim_base(cli: "pycozmo.Client") -> None:
-    """Base: não zera OLED no AnimationEnded (PyCozmo → COZMO 01)."""
+    """Preserva o rosto entre clips; a conclusão normal ainda libera a fila."""
     ac = cli.anim_controller
     if getattr(ac, "_cozmo_anim_base_guard", False):
         return
-    orig_clear = ac._clear_last_image_pkt
     orig_ended = ac._on_animation_ended
 
     def _clear_safe() -> None:
         if base_oled_usa_charger(cli):
             return
-        orig_clear()
+        if _imagem_fraca_para_resgate(ac.last_image_pkt):
+            from cozmo_companion.display.rosto import pkt_rosto_neutro
+
+            ac.last_image_pkt = pkt_rosto_neutro()
 
     def _on_animation_ended_safe(conn: object, pkt: object) -> None:
         from cozmo_companion.core.pycozmo_cli import resolver_cliente
@@ -3494,6 +3504,25 @@ def keeper_base_ativo() -> bool:
     return th is not None and th.is_alive()
 
 
+def cartoes_base_disponiveis(cli: "pycozmo.Client") -> bool:
+    from cozmo_companion.core.charger import na_base_oled
+
+    return (olhos_keeper_ativo() and na_base_oled(cli) and rx_link_ok()
+            and _oled_fase_aplicada == "verde" and not base_oled_loop_segurado()
+            and not modo_sono_oled_ativo() and not _sono_oled_texto_ativo)
+
+
+def olhos_keeper_ativo() -> bool:
+    """Keeper de clips com espaço para reações visuais sem reiniciar o emissor."""
+    with _display_lock:
+        return (
+            base_oled_stable_only()
+            and _display_keeper_grupo is not None
+            and _display_thread is not None
+            and _display_thread.is_alive()
+        )
+
+
 def oled_charger_vivo(cli: "pycozmo.Client") -> bool:
     """Keeper ou worker stream — OLED na base está ativo (≠ só _charger_worker_vivo)."""
     if _base_anim_loop_vivo():
@@ -3592,9 +3621,28 @@ def _loop_display_clip_keeper(
     cli: "pycozmo.Client", grupo: str, hz: float, geracao: int
 ) -> None:
     """Reproduz frames OLED do clip oficial — rosto Anki na base 100%%."""
-    from cozmo_companion.display.rosto import pkt_rosto_procedural
+    from cozmo_companion.core.charger import na_base_oled
+    from cozmo_companion.display.rosto import OlhosKeeper, pkt_rosto_procedural, som_da_reacao, som_ambiente
+
+    from cozmo_companion.display.extras_base import CartoesBase, som_original
 
     frames = _frames_clip_oled(cli, grupo)
+    olhos = OlhosKeeper() if base_oled_stable_only() else None
+    vitrine = None
+    if olhos is not None and os.environ.get("COZMO_BASE_OLHOS_ANKI", "0") == "1":
+        from cozmo_companion.display.ankiface import GRUPOS, VitrineAnki
+
+        disponiveis = tuple(nome for nome in GRUPOS if nome in cli.animation_groups)
+        vitrine = getattr(cli, "_cozmo_vitrine_anki", None)
+        if vitrine is None:
+            vitrine = VitrineAnki(
+                lambda nome: _frames_clip_oled(cli, nome),
+                agora=time.monotonic(), grupos=disponiveis,
+            )
+            cli._cozmo_vitrine_anki = vitrine
+        if getattr(cli, "_cozmo_cartoes_base", None) is None:
+            cli._cozmo_cartoes_base = CartoesBase()
+    som_habilitado = os.environ.get("COZMO_BASE_SOM_ANKI", "0") == "1"
     interval = 1.0 / hz
     ac = cli.anim_controller
     idx = 0
@@ -3602,6 +3650,21 @@ def _loop_display_clip_keeper(
     frame_n = 0
     ultimo_log = time.monotonic()
     while not _display_keeper_cancelado(geracao):
+        # A flag playing_animation pode ficar True depois que o controller
+        # parou; nesse caso ele não tem mais como disputar a tela com o keeper.
+        controller_em_uso = bool(
+            ac.thread and ac.thread.is_alive() and (ac.playing_audio or ac.playing_animation)
+        )
+        noite = bool(cli.__dict__.get("_cozmo_noite_ativa", False))
+        sono_noturno = bool(cli.__dict__.get("_cozmo_noite_dormindo", False))
+        vitrine_livre = bool(
+            vitrine is not None and not noite and not sono_noturno and na_base_oled(cli) and rx_link_ok()
+            and _oled_fase_aplicada == "verde" and not base_oled_loop_segurado()
+            and not modo_sono_oled_ativo() and not _sono_oled_texto_ativo
+            and not controller_em_uso
+        )
+        if vitrine is not None and not vitrine_livre:
+            vitrine.proximo(time.monotonic(), livre=False)
         if (
             _base_oled_animado_desativado()
             or _base_oled_ppclip_em_backoff()
@@ -3622,18 +3685,96 @@ def _loop_display_clip_keeper(
             if _display_stop.wait(interval):
                 break
             continue
+        if olhos is not None and base_oled_loop_segurado():
+            if _display_stop.wait(interval):
+                break
+            continue
         try:
             frame_n += 1
             if frame_n == 1:
                 _handshake_frame_oled(cli, force=True)
             elif frame_n % max(2, int(hz * 2)) == 0:
                 cli.conn.send(protocol_encoder.EnableAnimationState())
-            if frames:
+            pkt = olhos.proximo(dormindo=sono_noturno, noite=noite) if olhos is not None and rx_link_ok() else None
+            reacao_prioritaria = bool(olhos is not None and olhos.reacao_atual)
+            grupo_reacao = som_da_reacao(olhos.reacao_atual) if olhos is not None and olhos.reacao_inicio else None
+            grupo_original_novo = None
+            rotulo = None
+            agora = time.monotonic()
+            if vitrine_livre and not reacao_prioritaria:
+                cartao, rotulo = cli._cozmo_cartoes_base.retirar(agora)
+                if cartao is not None:
+                    pkt = cartao
+                elif agora < getattr(cli, "_cozmo_toque_anim_ate", 0.0):
+                    cli._cozmo_toque_anim_ate = 0.0
+                    vitrine.adiantar(agora)
+                    pkt = None
+            if pkt is None and vitrine is not None and vitrine_livre and not reacao_prioritaria:
+                anterior = vitrine.grupo
+                pkt = vitrine.proximo(time.monotonic(), livre=True)
+                if pkt is not None and vitrine.grupo != anterior:
+                    grupo_original_novo = vitrine.grupo
+            if pkt is None and frames:
                 pkt = frames[idx % len(frames)]
                 idx += passo
-            else:
+            elif pkt is None:
                 pkt = pkt_rosto_procedural(cli)
             enviar_oled(cli, pkt)
+            if rotulo is not None:
+                logger.info("Base OLED: cartão %s enviado", rotulo)
+                if rotulo.startswith("clima: "):
+                    cli._cozmo_clima_enviado = (agora, rotulo[7:])
+            # Sons originais locais: uma rajada curta no mesmo keeper, sem motores,
+            # sem novo thread ou sintetizador e sem alterar o volume global.
+            grupo_som = None
+            ganho = 0.0
+            motivo = ""
+            if grupo_reacao and agora >= cli.__dict__.get("_cozmo_som_carinho_depois", 0):
+                if cli.__dict__.get("_cozmo_som_ambiente_livre", False):
+                    grupo_som, ganho, motivo = grupo_reacao, (0.16 if noite else 0.48), "carinho"
+            elif sono_noturno and agora < cli.__dict__.get("_cozmo_noite_ronco_ate", 0):
+                if cli.__dict__.get("_cozmo_som_noturno_livre", False):
+                    cli._cozmo_noite_ronco_ate = 0.0
+                    grupo_som, ganho, motivo = random.choice(("Ronco1", "Ronco2", "Ronco3")), 0.10, "ronco"
+            elif grupo_original_novo is not None:
+                logger.info("Base OLED: expressão original Anki %s", grupo_original_novo)
+                if (not noite and cli.__dict__.get("_cozmo_som_ambiente_livre", False)
+                    and agora >= cli.__dict__.get("_cozmo_som_depois", 0)
+                    and time.localtime().tm_hour in range(8, 22)):
+                    grupo_som, ganho, motivo = som_ambiente(grupo_original_novo), 0.25, "ambiente"
+
+            if som_habilitado and grupo_som:
+                audio = som_original(grupo_som, ganho)
+                if audio:
+                    # Alto-falante vibra a carcaça: não interpretar som próprio
+                    # como um novo carinho (também vale para ronco).
+                    cli._cozmo_som_movimento_ate = time.monotonic() + len(audio)*FRAME_S + 0.7
+                n = 0
+                for frame_audio in audio:
+                    livre_som = (
+                        cli.__dict__.get("_cozmo_som_noturno_livre", False)
+                        and cli.__dict__.get("_cozmo_noite_dormindo", False)
+                        if motivo == "ronco" else cli.__dict__.get("_cozmo_som_ambiente_livre", False)
+                    )
+                    if (_display_keeper_cancelado(geracao) or not na_base_oled(cli)
+                        or not rx_link_ok() or _oled_fase_aplicada != "verde"
+                        or base_oled_loop_segurado() or modo_sono_oled_ativo()
+                        or _sono_oled_texto_ativo or _keeper_segura_tx_backpressure()
+                        or not livre_som
+                        or (ac.thread and ac.thread.is_alive() and ac.playing_audio)):
+                        break
+                    cli.conn.send(frame_audio)
+                    n += 1
+                    if _display_stop.wait(FRAME_S):
+                        break
+                if n:
+                    # Só consome o cooldown se algum pacote realmente saiu.
+                    if motivo == "carinho":
+                        cli._cozmo_som_carinho_depois = agora + (15.0 if noite else 8.0)
+                    elif motivo == "ambiente":
+                        cli._cozmo_som_depois = agora + random.uniform(240.0, 480.0)
+                    logger.info("Base OLED: som original %s %s (%d/%d pacotes, ganho %.2f)",
+                                motivo, grupo_som, n, len(audio), ganho)
             global _ultimo_exibir_clip_em, _ultimo_exibir_clip_grupo
             _ultimo_exibir_clip_em = time.monotonic()
             _ultimo_exibir_clip_grupo = grupo
@@ -3641,11 +3782,12 @@ def _loop_display_clip_keeper(
             if agora - ultimo_log >= 25.0:
                 ultimo_log = agora
                 logger.info(
-                    "Base OLED keeper TX: %s frame %d/%d (%.1f Hz)",
+                    "Base OLED keeper TX: %s frame %d/%d (%.1f Hz), gestos=%d",
                     grupo,
                     idx % max(len(frames), 1),
                     len(frames),
                     hz,
+                    olhos.gestos if olhos is not None else 0,
                 )
         except Exception as exc:
             logger.warning("display_clip_keeper %s: %s", grupo, exc)
@@ -4023,6 +4165,7 @@ def cabeca_base_neutra(cli: "pycozmo.Client", *, forcar: bool = False) -> None:
     if not forcar and not cabeca_precisa_reset(cli):
         return
     try:
+        cli._cozmo_cabeca_programatica_ate = time.monotonic() + 1.5
         cli.set_head_angle(
             angulo_cabeca_neutro(),
             max_speed=float(os.environ.get("BASE_HEAD_SPEED", "8.0")),
@@ -4363,9 +4506,9 @@ def detectar_cozmo01_suspeito(cli: "pycozmo.Client") -> bool:
     """
     from cozmo_companion.core.conexao import cozmo_alcanavel, cozmo_rota_ap
 
-    if not cozmo_alcanavel():
-        return False
     if rx_link_ok():
+        return False
+    if not cozmo_alcanavel():
         return False
     if _oled_tx_permitido(cli) and oled_frame_recente():
         return False
@@ -4611,15 +4754,16 @@ def modo_base_olhos(cli: "pycozmo.Client") -> None:
 
 
 def modo_mesa_vivo(cli: "pycozmo.Client") -> None:
-    from cozmo_companion.core.charger import base_sempre_na_carga
+    from cozmo_companion.core.charger import na_base_oled
     from cozmo_companion.core.conexao import cozmo_alcanavel
 
-    if base_sempre_na_carga():
+    if na_base_oled(cli):
         ligar_oled_base(cli, forcar=True, preso_na_base=True)
         return
     if not rx_link_ok() or not cozmo_alcanavel():
         logger.warning("Modo livre visual adiado — sessão/Wi-Fi instável")
         return
+    resetar_sessao_oled_base()
     _garantir_thread_anim(cli)
     ac = cli.anim_controller
     proc_livre = (

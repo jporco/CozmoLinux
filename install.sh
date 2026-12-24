@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
 VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION" 2>/dev/null || true)"
-VERSION="${VERSION:-3.1.0}"
+VERSION="${VERSION:-3.2.0}"
 
 case "${1:-}" in
   -h|--help)
@@ -167,7 +167,7 @@ Next steps:
      systemctl --user enable --now cozmo-companion.service
      systemctl --user enable --now cozmo-guardian.service
 
-  Volume/recovery CLI: cozmo | cozmo + | cozmo - | cozmo reboot
-  Logs: $ROOT/cozmo-companheiro.log
+  CLI: cozmo help | cozmo volume | cozmo + | cozmo - | cozmo start | cozmo stop | cozmo status | cozmo reboot
+  Logs: $ROOT/cozmo-companion.log and $ROOT/guardian.log
 
 EOF

@@ -101,16 +101,16 @@ def estabilizar_pos_audio(cli: pycozmo.Client, rx_antes: int) -> bool:
     return False
 
 
-def _bytes_to_cozmo(byte_string: bytes, rate_correction: int, channels: int) -> bytearray:
-    out = bytearray(744)
+def _bytes_to_cozmo(byte_string: bytes, rate_correction: int, channels: int, *, ganho: float = 1.0) -> bytearray:
+    out = bytearray([u_law_encoding(0) & 0xFF]) * 744
     n = channels * rate_correction
     bs = struct.unpack(f"{int(len(byte_string) / 2)}h", byte_string)[0::n]
     for i, s in enumerate(bs):
-        out[i] = u_law_encoding(s) & 0xFF
+        out[i] = u_law_encoding(int(s * ganho)) & 0xFF
     return out
 
 
-def _load_wav(caminho: Path) -> list[protocol_encoder.OutputAudio]:
+def _load_wav(caminho: Path, *, ganho: float = 1.0) -> list[protocol_encoder.OutputAudio]:
     pkts: list[protocol_encoder.OutputAudio] = []
     try:
         wf = wave.open(str(caminho), "r")
@@ -133,7 +133,7 @@ def _load_wav(caminho: Path) -> list[protocol_encoder.OutputAudio]:
                 break
             if not frame_in:
                 break
-            frame_out = _bytes_to_cozmo(frame_in, ratediv, channels)
+            frame_out = _bytes_to_cozmo(frame_in, ratediv, channels, ganho=max(0.0, min(1.0, ganho)))
             pkts.append(protocol_encoder.OutputAudio(samples=frame_out))
     return pkts
 

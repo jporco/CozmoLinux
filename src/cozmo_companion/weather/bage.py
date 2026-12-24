@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ FUSO = "America/Sao_Paulo"
 class Clima:
     temperatura_c: float
     atualizado_em: float
+    chuva_3h: int | None = None
 
 
 class BageWeather:
@@ -38,12 +40,23 @@ class BageWeather:
             "longitude": self.lon,
             "current": "temperature_2m",
             "timezone": self.tz,
+            "hourly": "precipitation_probability",
+            "forecast_hours": 4,
         }
         try:
             r = requests.get(url, params=params, timeout=8)
             r.raise_for_status()
-            temp = float(r.json()["current"]["temperature_2m"])
-            return Clima(temperatura_c=temp, atualizado_em=time.time())
+            dados = r.json()
+            temp = float(dados["current"]["temperature_2m"])
+            if not math.isfinite(temp):
+                return None
+            horario = dados.get("hourly") or {}
+            agora = dados["current"].get("time", "")
+            probs = [
+                v for t, v in zip(horario.get("time", ()), horario.get("precipitation_probability", ()))
+                if t > agora and isinstance(v, (int, float)) and 0 <= v <= 100
+            ][:3]
+            return Clima(temp, time.time(), round(max(probs)) if probs else None)
         except (requests.RequestException, KeyError, ValueError, TypeError) as exc:
             logger.warning("Clima indisponível: %s", exc)
             return None

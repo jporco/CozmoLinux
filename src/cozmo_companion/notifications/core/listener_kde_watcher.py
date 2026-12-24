@@ -84,11 +84,7 @@ if _DBUS_OK:
             notif = notificacao_from_kde_watcher(
                 app_name, app_icon, summary, body, hints_map
             )
-            logger.debug(
-                "RegisterWatcher: app=%r titulo=%r",
-                notif.app,
-                (notif.titulo or "")[:40],
-            )
+            logger.debug("RegisterWatcher: app=%r", notif.app)
             try:
                 self._callback(notif)
             except Exception as exc:

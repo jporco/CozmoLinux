@@ -1,35 +1,64 @@
 #!/usr/bin/env bash
-# Volume do Cozmo (áudio/TTS na base).
-#
-# Uso:
-#   cozmo       — volume atual (%)
-#   cozmo +     — sobe ~10% (65535 máx)
-#   cozmo -     — desce ~10%
-#   cozmo reboot — reinicia a sessão e espera o Cozmo reconectar
-#
-# Persiste COZMO_VOLUME em config.env; se o companheiro estiver rodando,
-# grava data/volume.txt e o serviço aplica em ~0,25s (set_volume imediato).
-#
-# PATH: export PATH="$HOME/CozmoLinux/bin:$PATH"
-# ou: ln -sf "$(pwd)/bin/cozmo" ~/.local/bin/cozmo  (setup.sh faz isso)
-
+# Controle do Cozmo e manutenção dos serviços de usuário.
 set -euo pipefail
 
 SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
 ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
-CONFIG="${ROOT}/config.env"
-VOLUME_FILE="${COZMO_VOLUME_FILE:-${ROOT}/data/volume.txt}"
+CONFIG="$ROOT/config.env"
+HELPER="$ROOT/scripts/cozmo-cli-helper.py"
+COMPANION="cozmo-companion.service"
+GUARDIAN="cozmo-guardian.service"
 MAX=65535
 DEFAULT=12000
-# ~10% do máximo por passo (+/-); override: COZMO_VOLUME_STEP=5000
-STEP="${COZMO_VOLUME_STEP:-6553}"
+
+_config_value() {
+  local key="$1" raw=""
+  if [[ -f "$CONFIG" ]]; then
+    raw="$(sed -nE "s/^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=[[:space:]]*//p" "$CONFIG" | tail -1 | sed -E 's/[[:space:]]+$//')"
+  fi
+  if [[ "$raw" == \"*\" || "$raw" == \'*\' ]]; then
+    raw="${raw:1:${#raw}-2}"
+  fi
+  printf '%s\n' "$raw"
+}
+
+_normalize_path() {
+  local path="$1"
+  case "$path" in
+    '~/'*) path="$HOME/${path:2}" ;;
+    /*) ;;
+    *) path="$ROOT/$path" ;;
+  esac
+  printf '%s\n' "$path"
+}
+
+_health_file() {
+  local raw="${COZMO_HEALTH_FILE:-$(_config_value COZMO_HEALTH_FILE)}"
+  _normalize_path "${raw:-$ROOT/data/cozmo-saude.json}"
+}
+
+_volume_file() {
+  local raw="${COZMO_VOLUME_FILE:-$(_config_value COZMO_VOLUME_FILE)}"
+  _normalize_path "${raw:-$ROOT/data/volume.txt}"
+}
+
+_uint() {
+  # Nunca enviar expressões lidas de config/argv para a aritmética do shell.
+  local raw="$1"
+  [[ "$raw" =~ ^[0-9]{1,9}$ ]] || return 1
+  printf '%d\n' "$((10#$raw))"
+}
 
 _volume_raw() {
-  if [[ -f "$CONFIG" ]] && grep -qE '^COZMO_VOLUME=' "$CONFIG"; then
-    grep -E '^COZMO_VOLUME=' "$CONFIG" | tail -1 | cut -d= -f2- | tr -d ' \r'
-    return
+  local raw="$(_config_value COZMO_VOLUME)" valor
+  if [[ -z "$raw" ]]; then
+    echo "$DEFAULT"
+  elif valor="$(_uint "$raw")"; then
+    _volume_clamp "$valor"
+  else
+    echo "COZMO_VOLUME inválido na configuração; mostrando o valor padrão." >&2
+    echo "$DEFAULT"
   fi
-  echo "$DEFAULT"
 }
 
 _volume_clamp() {
@@ -45,119 +74,235 @@ _volume_percent() {
   echo $(( (v * 100 + MAX / 2) / MAX ))
 }
 
+_control_lock() {
+  local runtime="${XDG_RUNTIME_DIR:-$HOME/.local/state/cozmo-companion}"
+  mkdir -p -- "$runtime"
+  ( umask 077; touch -- "$runtime/cozmo-cli.lock" )
+  exec 9>"$runtime/cozmo-cli.lock"
+  flock -n 9 || { echo "Há outro comando Cozmo em execução." >&2; return 1; }
+}
+
 _persist_config() {
   local v="$1"
-  mkdir -p "$(dirname "$CONFIG")"
   if [[ ! -f "$CONFIG" ]]; then
-    echo "COZMO_VOLUME=$v" >>"$CONFIG"
-    return
-  fi
-  if grep -qE '^COZMO_VOLUME=' "$CONFIG"; then
-    sed -i "s/^COZMO_VOLUME=.*/COZMO_VOLUME=$v/" "$CONFIG"
+    ( umask 077; printf 'COZMO_VOLUME=%s\n' "$v" >"$CONFIG" )
+  elif grep -qE '^[[:space:]]*(export[[:space:]]+)?COZMO_VOLUME[[:space:]]*=' "$CONFIG"; then
+    sed -i --follow-symlinks -E "s/^[[:space:]]*(export[[:space:]]+)?COZMO_VOLUME[[:space:]]*=.*/COZMO_VOLUME=$v/" "$CONFIG"
   else
-    echo "COZMO_VOLUME=$v" >>"$CONFIG"
+    printf '\nCOZMO_VOLUME=%s\n' "$v" >>"$CONFIG"
   fi
 }
 
 _apply_hot() {
-  local v="$1"
-  mkdir -p "$(dirname "$VOLUME_FILE")"
-  printf '%s\n' "$v" >"$VOLUME_FILE"
+  local v="$1" path tmp
+  path="$(_volume_file)"
+  mkdir -p -- "$(dirname "$path")"
+  tmp="$(mktemp "$(dirname "$path")/.cozmo-volume.XXXXXX")"
+  printf '%s\n' "$v" >"$tmp"
+  mv -f -- "$tmp" "$path"
 }
 
-_health_file() {
-  local raw=""
-  if [[ -f "$CONFIG" ]]; then
-    raw="$(sed -n 's/^COZMO_HEALTH_FILE=//p' "$CONFIG" | tail -1 | tr -d ' \r')"
+_show_volume() {
+  echo "Volume Cozmo: $(_volume_percent "$(_volume_raw)")%"
+}
+
+_set_volume() {
+  local novo="$1"
+  _persist_config "$novo"
+  _apply_hot "$novo"
+  echo "Volume Cozmo: $(_volume_percent "$novo")%"
+}
+
+_adjust() {
+  local direction="$1" raw_step step cur novo
+  raw_step="${COZMO_VOLUME_STEP:-$(_config_value COZMO_VOLUME_STEP)}"
+  step="$(_uint "${raw_step:-6553}")" || { echo "COZMO_VOLUME_STEP inválido." >&2; return 1; }
+  if (( step <= 0 || step > MAX )); then
+    echo "COZMO_VOLUME_STEP deve estar entre 1 e $MAX." >&2
+    return 1
   fi
-  if [[ -n "$raw" ]]; then
-    echo "${raw/#\~/$HOME}"
+  _control_lock
+  cur="$(_volume_raw)"
+  novo="$(_volume_clamp "$(( cur + direction * step ))")"
+  if (( novo == cur )); then
+    echo "Volume Cozmo: $(_volume_percent "$novo")% (limite)"
   else
-    echo "$HOME/.local/state/cozmo-companion/cozmo-saude.json"
+    _set_volume "$novo"
   fi
 }
 
-_health_connected_after() {
-  local path="$1" old_mtime="$2" mtime
-  [[ -f "$path" ]] || return 1
-  mtime="$(stat -c '%Y' "$path" 2>/dev/null || echo 0)"
-  (( mtime > old_mtime )) || return 1
-  grep -qE '"estado"[[:space:]]*:[[:space:]]*"CONNECTED"' "$path" || return 1
-  ! grep -qE '"rx_ok"[[:space:]]*:[[:space:]]*false' "$path"
+_volume() {
+  if [[ $# -eq 0 ]]; then
+    _show_volume
+  elif [[ $# -eq 1 ]]; then
+    local pct
+    pct="$(_uint "$1")" || { echo "Informe um volume entre 0 e 100." >&2; return 1; }
+    (( pct <= 100 )) || { echo "Informe um volume entre 0 e 100." >&2; return 1; }
+    _control_lock
+    _set_volume "$(( (pct * MAX + 50) / 100 ))"
+  else
+    echo "Uso: cozmo volume [0-100]" >&2
+    return 1
+  fi
+}
+
+_require_systemctl() {
+  command -v systemctl >/dev/null && command -v python3 >/dev/null || {
+    echo "systemctl ou python3 indisponível." >&2
+    return 1
+  }
+}
+
+_state() { systemctl --user show --property=ActiveState --value "$1"; }
+_pid() { systemctl --user show --property=MainPID --value "$1"; }
+_manual() { python3 "$HELPER" "$1" "$ROOT" "$2" "$3"; }
+_health() {
+  local mode="$1"
+  shift
+  python3 "$HELPER" "$mode" "$(_health_file)" "$@"
+}
+_started_mono() { systemctl --user show --property=ExecMainStartTimestampMonotonic --value "$COMPANION"; }
+_health_current() {
+  local started
+  started="$(_started_mono)" || started=0
+  _health health "${started:-0}"
+}
+
+_stop_unit() {
+  local unit="$1" state pid
+  if ! systemctl --user stop "$unit"; then
+    echo "Falha ao parar $unit." >&2
+    return 1
+  fi
+  state="$(_state "$unit")" || return 1
+  pid="$(_pid "$unit")" || return 1
+  if [[ "$state" != inactive || "$pid" != 0 ]]; then
+    echo "$unit não confirmou parada (estado: ${state:-desconhecido})." >&2
+    return 1
+  fi
+}
+
+_stop_all() {
+  # Guardian pode subir o companion; sempre parar e confirmar o Guardian primeiro.
+  _stop_unit "$GUARDIAN" || return 1
+  _manual manual-stop guardian 0 || return 1
+  _stop_unit "$COMPANION" || return 1
+  _manual manual-stop companion 0 || return 1
+  if [[ "$(_state "$GUARDIAN")" != inactive || "$(_state "$COMPANION")" != inactive ]]; then
+    echo "Não foi possível confirmar ambos inativos." >&2
+    return 1
+  fi
+}
+
+_start_services() {
+  local cpid gpid
+  cpid="$(_pid "$COMPANION")" || return 1
+  gpid="$(_pid "$GUARDIAN")" || return 1
+  [[ "$cpid" =~ ^[0-9]+$ && "$gpid" =~ ^[0-9]+$ ]] || return 1
+  # Não criar duplicatas se alguém iniciou a versão de terminal do checkout.
+  _manual manual-check guardian "$gpid" || { echo "Use cozmo stop antes de iniciar pelo systemd." >&2; return 1; }
+  _manual manual-check companion "$cpid" || { echo "Use cozmo stop antes de iniciar pelo systemd." >&2; return 1; }
+  systemctl --user start "$COMPANION" || return 1
+  if [[ "$(_state "$COMPANION")" != active ]]; then
+    echo "Companion não confirmou estado ativo." >&2
+    return 1
+  fi
+  systemctl --user start "$GUARDIAN" || return 1
+  if [[ "$(_state "$GUARDIAN")" != active || "$(_state "$COMPANION")" != active ]]; then
+    echo "Os dois serviços não confirmaram estado ativo." >&2
+    return 1
+  fi
+}
+
+_status() {
+  local companion guardian cpid gpid rc=0
+  _require_systemctl || return 1
+  companion="$(_state "$COMPANION")" || return 1
+  guardian="$(_state "$GUARDIAN")" || return 1
+  cpid="$(_pid "$COMPANION")" || return 1
+  gpid="$(_pid "$GUARDIAN")" || return 1
+  echo "Companion: ${companion:-desconhecido}"
+  echo "Guardian:  ${guardian:-desconhecido}"
+  [[ "$cpid" =~ ^[0-9]+$ && "$gpid" =~ ^[0-9]+$ ]] || return 1
+  _manual manual-check companion "$cpid" || rc=3
+  _manual manual-check guardian "$gpid" || rc=3
+  if [[ "$companion" == active ]]; then
+    _health_current
+  elif [[ "$companion" == inactive && "$guardian" == inactive && "$rc" == 0 ]]; then
+    echo "Cozmo parado no PC."
+  else
+    echo "Robô: conexão não confirmada."
+  fi
+  [[ "$companion" == active && "$guardian" == active ]] || rc=3
+  return "$rc"
+}
+
+_start() {
+  _require_systemctl
+  _control_lock
+  _start_services
+  echo "Cozmo iniciado no PC: Companion e Guardian ativos."
+  _health_current
+}
+
+_stop() {
+  _require_systemctl
+  _control_lock
+  _stop_all
+  echo "Cozmo parado no PC: Companion e Guardian inativos."
+  echo "O início automático no próximo login/reinício foi preservado."
 }
 
 _reboot() {
-  command -v systemctl >/dev/null 2>&1 || {
-    echo "systemctl não encontrado" >&2
-    return 1
-  }
-
-  local health old_mtime deadline
-  health="$(_health_file)"
-  old_mtime="$(stat -c '%Y' "$health" 2>/dev/null || echo 0)"
-  deadline=$(( $(date +%s) + 90 ))
-
+  local marker seconds deadline started
+  _require_systemctl
+  _control_lock
+  seconds="$(_uint "${COZMO_REBOOT_TIMEOUT_S:-90}")" || return 1
+  (( seconds > 0 && seconds <= 600 )) || return 1
   echo "Reiniciando sessão do Cozmo..."
-  systemctl --user restart cozmo-companion.service
-  # O guardian pode ter sido parado manualmente; garantir que ele também volte.
-  systemctl --user start cozmo-guardian.service 2>/dev/null || true
-
-  while (( $(date +%s) < deadline )); do
-    if systemctl --user is-active --quiet cozmo-companion.service \
-      && _health_connected_after "$health" "$old_mtime"; then
+  _stop_all
+  # Capturar após a parada: uma atualização da instância antiga não pode
+  # ser confundida com o heartbeat da nova sessão.
+  marker="$(_health marker)"
+  _start_services
+  started="$(_started_mono)" || started=0
+  deadline=$(( SECONDS + seconds ))
+  while (( SECONDS < deadline )); do
+    if [[ "$(_state "$COMPANION")" == active && "$(_state "$GUARDIAN")" == active ]] \
+      && _health connected-after "$marker" "${started:-0}"; then
       echo "Cozmo reconectado e sessão saudável."
       return 0
     fi
     sleep 2
   done
-
-  echo "Falha: o serviço não confirmou uma nova sessão CONNECTED em 90 s." >&2
-  systemctl --user status cozmo-companion.service --no-pager -l || true
+  echo "Serviços iniciados, mas uma nova sessão saudável não foi confirmada em ${seconds}s." >&2
+  _status || true
   return 1
 }
 
-_show() {
-  local v pct
-  v="$(_volume_clamp "$(_volume_raw)")"
-  pct="$(_volume_percent "$v")"
-  echo "Volume Cozmo: ${pct}%"
-}
-
-_adjust() {
-  local delta="$1"
-  local cur novo pct
-  cur="$(_volume_clamp "$(_volume_raw)")"
-  novo="$(_volume_clamp $(( cur + delta )))"
-  if (( novo == cur )); then
-    pct="$(_volume_percent "$novo")"
-    if (( delta > 0 )); then
-      echo "Volume Cozmo: ${pct}% (máximo)"
-    else
-      echo "Volume Cozmo: ${pct}% (mínimo)"
-    fi
-    return 0
-  fi
-  _persist_config "$novo"
-  _apply_hot "$novo"
-  pct="$(_volume_percent "$novo")"
-  echo "Volume Cozmo: ${pct}%"
+_help() {
+  cat <<'EOF'
+CozmoLinux — comandos do PC
+  cozmo / cozmo volume     Mostra o volume configurado.
+  cozmo + / cozmo -        Ajusta o volume em um passo (~10%).
+  cozmo volume 0–100       Define o volume em porcentagem.
+  cozmo start              Inicia Companion e Guardian.
+  cozmo stop               Para Guardian e Companion até novo start/login.
+  cozmo status             Mostra serviços e heartbeat, sem conectar ao robô.
+  cozmo reboot             Reinicia ambos e aguarda uma nova sessão saudável.
+  cozmo help               Mostra esta lista.
+EOF
 }
 
 case "${1:-}" in
-  ''|-h|--help|help)
-    _show
-    ;;
-  '+')
-    _adjust "$STEP"
-    ;;
-  '-')
-    _adjust "-$STEP"
-    ;;
-  reboot)
-    _reboot
-    ;;
-  *)
-    echo "Uso: cozmo | cozmo + | cozmo - | cozmo reboot" >&2
-    exit 1
-    ;;
+  '') _show_volume ;;
+  -h|--help|help) _help ;;
+  volume) shift; _volume "$@" ;;
+  '+') [[ $# == 1 ]] && _adjust 1 ;;
+  '-') [[ $# == 1 ]] && _adjust -1 ;;
+  start) [[ $# == 1 ]] && _start ;;
+  stop) [[ $# == 1 ]] && _stop ;;
+  status) [[ $# == 1 ]] && _status ;;
+  reboot) [[ $# == 1 ]] && _reboot ;;
+  *) _help >&2; exit 1 ;;
 esac

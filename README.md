@@ -1,4 +1,20 @@
-# CozmoLinux 3.1.0
+![CozmoLinux — O Cozmo junto do seu desktop Linux.](docs/portfolio/banner.svg)
+
+# CozmoLinux
+
+Controle e acompanhe um robô Anki Cozmo pelo Linux sem depender do celular. O foco é manter um modo base estável na estação de carregamento, com reações a sensores, notificações KDE e recursos de voz.
+
+**Conexão Wi-Fi · modos base e livre · OLED · reconhecimento de voz · watchdog**
+
+## Demonstração
+
+<p align="center"><img src="docs/portfolio/cozmo-demo.png" alt="Demonstração de CozmoLinux, sem dados reais" width="920"></p>
+
+Render gerado pelo módulo original da tela OLED, com notificação fictícia e ampliação de 5×. Nenhum robô foi conectado durante a demonstração.
+
+[Instruções em inglês](#english) · [Instruções em português (Brasil)](#português-brasil)
+
+## English
 
 Run an **Anki Cozmo** robot from a Linux PC — no phone required. CozmoLinux 3.1.0 connects over Wi-Fi, keeps the robot on the charger, uses the original Cozmo animation/behavior resources, reacts to face, sound, touch and motion, shows notifications on the OLED, and supports voice wake word + optional local LLM chat (Ollama).
 

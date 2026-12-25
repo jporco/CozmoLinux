@@ -104,6 +104,9 @@ class AnimationDirector:
             )
         elif intent == AnimIntent.SHAKE:
             candidatos = (
+                "DizzyReactionSoft",
+                "DizzyReactionMedium",
+                "DizzyReactionHard",
                 "CodeLabDizzy",
                 "CodeLabWhoa",
                 "CodeLabWhew",

@@ -3640,8 +3640,8 @@ def _loop_display_clip_keeper(
                 agora=time.monotonic(), grupos=disponiveis,
             )
             cli._cozmo_vitrine_anki = vitrine
-        if getattr(cli, "_cozmo_cartoes_base", None) is None:
-            cli._cozmo_cartoes_base = CartoesBase()
+    if olhos is not None and getattr(cli, "_cozmo_cartoes_base", None) is None:
+        cli._cozmo_cartoes_base = CartoesBase()
     som_habilitado = os.environ.get("COZMO_BASE_SOM_ANKI", "0") == "1"
     interval = 1.0 / hz
     ac = cli.anim_controller
@@ -3701,11 +3701,14 @@ def _loop_display_clip_keeper(
             grupo_original_novo = None
             rotulo = None
             agora = time.monotonic()
-            if vitrine_livre and not reacao_prioritaria:
-                cartao, rotulo = cli._cozmo_cartoes_base.retirar(agora)
+            cartoes_livres = bool(olhos is not None and not sono_noturno and na_base_oled(cli)
+                and rx_link_ok() and _oled_fase_aplicada == "verde"
+                and not base_oled_loop_segurado() and not controller_em_uso)
+            if cartoes_livres and not reacao_prioritaria:
+                cartao, rotulo = cli._cozmo_cartoes_base.retirar(agora, somente_prioritario=noite)
                 if cartao is not None:
                     pkt = cartao
-                elif agora < getattr(cli, "_cozmo_toque_anim_ate", 0.0):
+                elif vitrine is not None and agora < getattr(cli, "_cozmo_toque_anim_ate", 0.0):
                     cli._cozmo_toque_anim_ate = 0.0
                     vitrine.adiantar(agora)
                     pkt = None

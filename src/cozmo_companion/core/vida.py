@@ -191,6 +191,9 @@ class CicloVida:
         self._publicar_noite(cli)
         if estava:
             logger.info("Noite: acordou (%s); keeper OLED preservado", motivo)
+            if motivo == "fim_cochilo":
+                from cozmo_companion.display.rosto import solicitar_reacao_visual
+                solicitar_reacao_visual("wake", frames=3)
 
     def _sair_sono_legado_noite(
         self, cli: "pycozmo.Client", *, agora: float, motivo: str,

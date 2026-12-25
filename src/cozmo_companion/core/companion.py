@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import random
 import signal
@@ -120,9 +121,13 @@ class Companion(CompanionVoz):
         self._base = BaseGuard()
         self._vivo = VivoNaBase()
         self._anim_director = AnimationDirector()
-        from cozmo_companion.core.sensory_reactions import MotionReactionDetector
+        from cozmo_companion.core.sensory_reactions import MotionReactionDetector, RepousoBase
 
         self._motion_reactions = MotionReactionDetector(self._on_motion_reaction)
+        self._repouso_base = RepousoBase()
+        self._cartao_gesto_pendente = None
+        self._proximo_cartao_gesto = 0
+        self._shake_livre_ate = 0.0
         self._ultima_reacao_sensor = 0.0
         self._ultimo_evento_percepcao = 0.0
         self._espirito = Espirito()
@@ -254,7 +259,14 @@ class Companion(CompanionVoz):
         from cozmo_companion.core.sensory_reactions import SensorReaction
 
         agora = time.monotonic()
-        if agora - self._ultima_reacao_sensor < float(
+        # A escolha lógica do botão, não o contato/pickup, define a sacudida.
+        if evento == SensorReaction.SHAKE:
+            if not self._base.mesa_escolhida:
+                self._pedir_cartao_gesto(agora)
+            else:
+                self._shake_livre_ate = agora + 5.0
+            return
+        if evento != SensorReaction.SHAKE and agora - self._ultima_reacao_sensor < float(
             os.environ.get("COZMO_SENSOR_REACTION_COOLDOWN_S", "2.5")
         ):
             return
@@ -295,6 +307,15 @@ class Companion(CompanionVoz):
         return em_base(self.cli) or na_base(self.cli) or carregando(self.cli)
 
     def _safety_state(self) -> SafetyState:
+        from pycozmo import robot
+        from cozmo_companion.core.charger import bateria_baixa
+        orientacao = getattr(self.cli, "robot_orientation", None)
+        upright = not isinstance(orientacao, robot.RobotOrientation) or orientacao == robot.RobotOrientation.ON_THREADS
+        try:
+            falling = bool(int(self.cli.robot_status) & robot.RobotStatusFlag.IS_FALLING)
+            bateria_ok = not bateria_baixa(self.cli)
+        except (TypeError, ValueError, AttributeError):
+            falling, bateria_ok = False, True
         agora = time.monotonic()
         post_rec = float(os.environ.get("COZMO_POST_RECONNECT_S", "22"))
         quieto_sem_tts = (
@@ -316,6 +337,7 @@ class Companion(CompanionVoz):
                 quiet=quieto_sem_tts,
                 rx_ok=self._gov.ultimo_rx_ok,
                 recovering=self._recuperador.stall_consecutivo > 0,
+                upright=upright and not falling, battery_ok=bateria_ok,
             )
         )
 
@@ -371,6 +393,10 @@ class Companion(CompanionVoz):
             from cozmo_companion.core.motor_cozmo import olhos_keeper_ativo
             from cozmo_companion.display.rosto import solicitar_reacao_visual
 
+            agora = time.monotonic()
+            if agora - self._ultimo_perception_anim < 8.0:
+                return
+            self._ultimo_perception_anim = agora
             rosto = evento.kind == PerceptionEventKind.FACE_SEEN
             solicitar_reacao_visual(
                 "face" if rosto else "motion",
@@ -636,6 +662,37 @@ class Companion(CompanionVoz):
             return True
         return False
 
+    def _pedir_cartao_gesto(self, agora: float) -> None:
+        # Não liberar movimento nem bloquear o loop enquanto busca clima.
+        if self._cartao_gesto_pendente is not None:
+            return
+        self._vida.registrar_interacao(25.0, cli=self.cli, motivo="sacudida",
+                                       preso_na_base=True)
+        self._ultimo_carinho = agora
+        self._cartao_gesto_pendente = (self._proximo_cartao_gesto, agora + 8.0)
+        self._visor_clima.atualizar(agora)
+        logger.info("Sacudida base: cartão solicitado %d", self._proximo_cartao_gesto)
+
+    def _tick_cartao_gesto(self, agora: float) -> None:
+        pendente = getattr(self, "_cartao_gesto_pendente", None)
+        if pendente is None:
+            return
+        indice, vence = pendente
+        if agora >= vence or self._base.mesa_escolhida:
+            self._cartao_gesto_pendente = None
+            return
+        if not self._gov.ultimo_rx_ok or self._falando or not self._fila.livre:
+            return
+        if indice != 0 and self._visor_clima._atual() is None:
+            busca = self._visor_clima.busca
+            if busca is not None and busca.is_alive() and agora < vence - 2:
+                return
+        texto = self._visor_clima.cartao_gesto(indice)
+        if self._cartao_clima_base(texto, agora, toque=True):
+            self._proximo_cartao_gesto = (indice + 1) % 3
+            self._cartao_gesto_pendente = None
+            logger.info("Sacudida base: cartão %d enfileirado", indice)
+
     def _tick_clima_base(self) -> None:
         base_livre = (
             self._na_base_efetivo() and self._base.preso_na_base
@@ -645,6 +702,7 @@ class Companion(CompanionVoz):
         )
         self.cli._cozmo_som_ambiente_livre = base_livre and not self._vida.em_sono
         self.cli._cozmo_som_noturno_livre = base_livre
+        self._tick_cartao_gesto(time.monotonic())
         if not self._clima_no_oled or self._vida.dormindo or not self._na_base_efetivo() or getattr(self._vida, "noite_ativa", False) is True:
             return
         agora = time.monotonic()
@@ -658,7 +716,7 @@ class Companion(CompanionVoz):
             or self.tela.ocupada() or self._periodo_quieto_ativo()
             or self._gov.fase.value != "verde" or agora - self._ultimo_carinho < 10):
             return
-        texto = self._visor_clima.aviso(agora)
+        texto = self._visor_clima.aviso(agora) if os.environ.get("COZMO_BASE_CLIMA_AUTO", "0") == "1" else None
         if texto:
             self._clima_ultima_tentativa = agora
             self._cartao_clima_base(texto, agora)
@@ -760,11 +818,15 @@ class Companion(CompanionVoz):
                 ouv.resume()
 
     def _eventos(self) -> None:
+        if self.cli.__dict__.get("_cozmo_eventos_companion") is self:
+            return
+        self.cli._cozmo_eventos_companion = self
         def ao_camera_chunk(_src, _pkt) -> None:
             total = self.cli.__dict__.get("_cozmo_camera_chunks", 0)
             self.cli._cozmo_camera_chunks = total + 1
 
         def ao_estado(_src, pkt: protocol_encoder.RobotState) -> None:
+            from pycozmo import robot
             pico = max(abs(pkt.lwheel_speed_mmps), abs(pkt.rwheel_speed_mmps))
             anterior = self.cli.__dict__.get("_cozmo_rodas_pico_mmps", 0.0)
             self.cli._cozmo_rodas_pico_mmps = max(anterior, pico)
@@ -772,6 +834,16 @@ class Companion(CompanionVoz):
             # A amostragem do RobotState mantém a detecção mesmo entre ticks.
             if all(hasattr(pkt, campo) for campo in ("accel_x", "accel_y", "accel_z")):
                 self._carinho.amostrar_imu(pkt.accel_x, pkt.accel_y, pkt.accel_z)
+                # O shake precisa da taxa do RobotState, não do loop a 4 Hz.
+                self.cli._cozmo_sensor_estado_em = time.monotonic()
+                self.cli._cozmo_touch_raw = int(getattr(pkt, "backpack_touch_sensor_raw", 0))
+                self.cli._cozmo_gyro_raw = (getattr(pkt, "gyro_x", 0), getattr(pkt, "gyro_y", 0), getattr(pkt, "gyro_z", 0))
+                self._motion_reactions.amostrar(
+                    (pkt.accel_x, pkt.accel_y, pkt.accel_z),
+                    picked=bool(getattr(pkt, "status", 0) & robot.RobotStatusFlag.IS_PICKED_UP)
+                    or (max(abs(x) for x in self.cli._cozmo_gyro_raw) > 0.85
+                        and pico < 4.0 and time.monotonic() >= self.cli.__dict__.get("_cozmo_cabeca_programatica_ate", 0.0)),
+                )
 
         def ao_botao(_cli: pycozmo.Client, pkt: protocol_encoder.ButtonPressed) -> None:
             if not pkt.pressed:
@@ -794,7 +866,7 @@ class Companion(CompanionVoz):
 
             c = resolver_cliente(pkt_src)
             self._base.registrar_pickup(c, pegou)
-            if pegou and self._base.preso_na_base:
+            if pegou:
                 c.stop_all_motors()
 
         def ao_buffer_anim_cheio(_cli: pycozmo.Client, cheio: bool) -> None:
@@ -903,7 +975,7 @@ class Companion(CompanionVoz):
             if isinstance(pkt, (protocol_encoder.SetHeadAngle, protocol_encoder.MoveHead, protocol_encoder.AnimHead)):
                 # Echo de comando próprio não é carinho.
                 dur = getattr(pkt, "duration_sec", 0.0) or getattr(pkt, "duration_ms", 0) / 1000.0
-                cli._cozmo_cabeca_programatica_ate = time.monotonic() + max(1.5, min(5.0, dur + 0.5))
+                cli._cozmo_cabeca_programatica_ate = max(cli.__dict__.get("_cozmo_cabeca_programatica_ate", 0.0), time.monotonic() + max(1.5, min(5.0, dur + 0.5)))
             if isinstance(pkt, (protocol_encoder.MoveLift, protocol_encoder.AnimLift, protocol_encoder.SetLiftHeight)):
                 if not self._safety_state().lift_allowed:
                     # Somente parada ou recolhimento explícito até o mínimo.
@@ -971,7 +1043,7 @@ class Companion(CompanionVoz):
         from cozmo_companion.core.charger import base_sempre_na_carga, definir_oled_preso_na_base
 
         preso = self._base.preso_na_base
-        if base_sempre_na_carga() and not preso and self._base._no_contato_base(self.cli):
+        if not modo_botao() and base_sempre_na_carga() and not preso and self._base._no_contato_base(self.cli):
             self._base.entrou_na_base(self.cli, silencioso=True)
             preso = True
         safety = self._safety_state()
@@ -1313,8 +1385,8 @@ class Companion(CompanionVoz):
     def _atualizar_cliente(self, cli: pycozmo.Client) -> None:
         self.cli = cli
         self.tela.cli = cli
-        self._face.cli = cli
-        self._mesa.cli = cli
+        self._face.rebind(cli)
+        self._mesa.rebind(cli)
         self._instalar_trava_rodas()
         self._eventos()
 
@@ -1821,10 +1893,15 @@ class Companion(CompanionVoz):
                     "movimento_permitido": self._safety_state().movement_allowed,
                     "noite_ativa": getattr(self._vida, "noite_ativa", False) is True,
                     "sono_noturno": getattr(self._vida, "sono_noturno_ativo", False) is True,
+                    "cabeca_graus": round(math.degrees(self.cli.head_angle.radians), 1),
                     "dormindo": bool(self._vida.dormindo),
                     "explorador": self._explorador._estado,
                     "camera_pronta": self._face.caminho_observado,
                     "camera_ativa": self._face.ativo,
+                    "contato_fisico_base": self._contato_base_fisico(),
+                    "pegou": bool(self.cli.robot_picked_up),
+                    "touch_raw": self.cli.__dict__.get("_cozmo_touch_raw"),
+                    "gyro": self.cli.__dict__.get("_cozmo_gyro_raw"),
                     "camera_imagens": self._face._imagens_recebidas,
                     "camera_processadas": self._face._frames_janela,
                     "camera_chunks": self.cli.__dict__.get("_cozmo_camera_chunks", 0),
@@ -1920,6 +1997,10 @@ class Companion(CompanionVoz):
     # ── vivo leve ──
 
     def _pulse_vivo(self) -> None:
+        # O modo botão já tem keeper, cabeça natural e PetLivre.
+        # Evita dois agendadores comandando a mesma cabeça a cada 15 s.
+        if modo_botao():
+            return
         agora = time.monotonic()
         if self._vida.dormindo or (self._na_base_efetivo() and getattr(self._vida, "noite_ativa", False) is True):
             return
@@ -1970,7 +2051,7 @@ class Companion(CompanionVoz):
         self._vivo.reagir_ouvir(self.cli)
 
     def _tick_escuro(self) -> None:
-        if not self._na_base_efetivo():
+        if not self._na_base_efetivo() or self._vida.noite_ativa:
             return
         from cozmo_companion.core.charger import carga_prioritaria
 
@@ -1996,6 +2077,11 @@ class Companion(CompanionVoz):
         if not self._face.ativo:
             return
         safety = self._safety_state()
+        if not safety.camera_allowed or (safety.effective_base and (self._vida.noite_ativa or self._vida.dormindo
+             or self._gov.fase != FaseLink.VERDE or not safety.camera_allowed or
+             self._modo_atual == ModoPerf.JOGO or self.cli.robot_picked_up)):
+            self._face.desligar()
+            return
         self._face.ativar_vigilancia_obstaculo(
             self._base.mesa_escolhida and not safety.effective_base and safety.camera_allowed
         )
@@ -2010,14 +2096,55 @@ class Companion(CompanionVoz):
         )
         self._face.tick(permitido=permitido, corpo_permitido=not self._explorador.explorando)
 
+    def _tick_cabeca_natural(self) -> None:
+        """Um gesto barato no dock, inclusive à noite; nenhum TX se inseguro."""
+        from cozmo_companion.core.charger import carga_prioritaria
+        from cozmo_companion.core.motor_cozmo import rx_link_ok
+        from cozmo_companion.core.sensory_reactions import rodas_realmente_movendo
+        from pycozmo import robot
+
+        agora = time.monotonic()
+        if not (
+            self._base.preso_na_base and not self._base.mesa_escolhida
+            and not self.cli.robot_picked_up
+            and getattr(self.cli, "robot_orientation", robot.RobotOrientation.ON_THREADS) == robot.RobotOrientation.ON_THREADS
+            and not rodas_realmente_movendo(self.cli) and self._gov.ultimo_rx_ok and rx_link_ok()
+            and self._gov.fase == FaseLink.VERDE and not carga_prioritaria()
+            and not self._periodo_quieto_ativo() and not self._em_transicao()
+            and not self._falando and not self._llm_ocupado and self._fila.livre
+            and not self.tela.ocupada() and not self._face.ativo and not self._carinho_cabeca_externa()
+            and agora - self._ultimo_carinho >= 4.0
+        ):
+            return
+        noite = self._vida.noite_ativa
+        sono = self._vida.sono_noturno_ativo
+        if self._vida.dormindo and not sono:
+            return
+        self._vivo.tick_cabeca_base(self.cli, noite=noite, dormindo=sono,
+                                    reservar=lambda: self._gov.reservar("micro"))
+
     def _loop_vida(self) -> None:
+        from cozmo_companion.core.sensory_reactions import RepousoBase, rodas_realmente_movendo
         safety = self._safety_state()
+        repouso = getattr(self, "_repouso_base", None)
+        if repouso is None:
+            self._repouso_base = repouso = RepousoBase()
+        from pycozmo import robot
+        inclinado = getattr(self.cli, "robot_orientation", robot.RobotOrientation.ON_THREADS) != robot.RobotOrientation.ON_THREADS
+        movimento_real = rodas_realmente_movendo(self.cli) or self._explorador.movendo_rodas
+        repousando = repouso.em_repouso(contato=self._contato_base_fisico(),
+            picked=bool(self.cli.robot_picked_up) or inclinado, movendo=movimento_real,
+            modo_base=bool(self._base.preso_na_base and not self._base.mesa_escolhida),
+            agora=time.monotonic())
         pode_cam = (
             safety.camera_allowed
             and self._gov.pode("camera")
             and not self._falando
             and not self._pos_tts_ativo()
-            and not self._carinho_recente()
+            and not self._carinho_recente() and repousando
+            and getattr(self, "_cartao_gesto_pendente", None) is None
+            and not self._vida.noite_ativa and self._fila.livre
+            and self._gov.fase == FaseLink.VERDE and self._modo_atual != ModoPerf.JOGO
         )
         from cozmo_companion.core.motor_cozmo import pode_tocar_anim_direto
 
@@ -2038,9 +2165,9 @@ class Companion(CompanionVoz):
                 )
             ),
             pode_camera=pode_cam,
-            movendo=bool(self._explorador.movendo_rodas or self._explorador.explorando or self.cli.robot_moving),
+            movendo=bool(movimento_real or not repousando),
             pode_cochilar=(
-                safety.effective_base and self._base.preso_na_base
+                safety.effective_base and repousando and self._base.preso_na_base
                 and not getattr(self._base, "mesa_escolhida", False)
                 and self._gov.ultimo_rx_ok
                 and not self.cli.robot_picked_up
@@ -2053,15 +2180,33 @@ class Companion(CompanionVoz):
 
     def _loop_pet_autonomo(self) -> None:
         safety = self._safety_state()
+        agora = time.monotonic()
+        if agora < getattr(self, "_shake_livre_ate", 0.0):
+            if not self._base.mesa_escolhida:
+                self._shake_livre_ate = 0.0
+            elif self._fila.livre and not self._falando and not self._llm_ocupado and safety.animation_allowed:
+                disponiveis = set(self.cli.animation_groups.keys())
+                pool = tuple(g for g in ("DizzyReactionSoft", "DizzyReactionMedium", "DizzyReactionHard", "CodeLabDizzy")
+                             if g in disponiveis)
+                if pool and self._fila.enviar_anim(pool, prioridade=True):
+                    self._shake_livre_ate = 0.0
+                    logger.info("Sacudida livre: reação original de tontura")
+                    return
+            # Adiar ação autônoma enquanto a reação solicitada espera.
+            return
         if not self._fila.ocupada and not self._falando:
             luzes = getattr(self, "_luzes", None)
             if luzes is not None:
-                luzes.tick(self.cli, na_base=safety.effective_base)
-        if self._vida.dormindo or self._falando or self._llm_ocupado:
+                luzes.tick(self.cli, na_base=safety.effective_base, quieto=self._vida.noite_ativa or self._vida.dormindo)
+        if self._vida.dormindo or self._falando or self._llm_ocupado or self.cli.robot_picked_up:
             return
         livre = safety.movement_allowed
         free_ready = safety.free_armed and not safety.effective_base
         no_carregador_livre = safety.free_armed and safety.effective_base
+        if not livre and self._explorador.movendo_rodas:
+            self._explorador.parar_tudo(self.cli)
+        if not livre and not safety.effective_base:
+            return
 
         ocupado = self._fila.ocupada or self._periodo_quieto_ativo()
         self._face.ativar_vigilancia_obstaculo(
@@ -2243,6 +2388,7 @@ class Companion(CompanionVoz):
             )
             religar_oled_acordado_base(self.cli, forcar=True)
             logger.info("Boot — OLED acordado (keeper estável)")
+            self._vida._proxima_camera = time.monotonic() + max(60.0, float(os.environ.get("BASE_CAM_BOOT_DELAY_S", "90")))
         else:
             if not base_oled_usa_charger(self.cli):
                 parar_flood_anim(self.cli)
@@ -2338,6 +2484,7 @@ class Companion(CompanionVoz):
                     self._base.tick(self.cli)
                     self._sincronizar_local()
                     self._ajustar_stt_base()
+                    self._motion_reactions.update(self.cli)
                     self._carinho.update(
                         self.cli,
                         preso_na_base=self._na_base_efetivo(),
@@ -2345,7 +2492,6 @@ class Companion(CompanionVoz):
                         face_ativo=self._face.buscando,
                         cabeca_externa=self._carinho_cabeca_externa(),
                     )
-                    self._motion_reactions.update(self.cli)
                 self._processar_stt()
                 if not online:
                     if rede.rota_ap is False:
@@ -2384,26 +2530,16 @@ class Companion(CompanionVoz):
                 self._executar_fala()
                 self._pulse_vivo()
                 self._loop_pet_autonomo()
-                from cozmo_companion.core.motor_cozmo import base_oled_modo_direto
-
-                if (
-                    self._na_base_efetivo()
-                    and not self._falando
-                    and self._fila.livre
-                    and not self._vida.dormindo
-                    and getattr(self._vida, "noite_ativa", False) is not True
-                    and not self._carinho_recente()
-                    and not base_oled_modo_direto()
-                ):
-                    self._vivo.tick_cabeca_base(self.cli)
                 self._loop_vida()
+                self._tick_cabeca_natural()
                 self._tick_escuro()
                 self._tick_face()
                 safety = self._safety_state()
                 self._motores.tick(
                     self.cli,
                     na_base=safety.effective_base,
-                    movimento_permitido=safety.movement_allowed,
+                    movimento_permitido=(safety.movement_allowed and self._mesa.sensores.chao_observado
+                                        and self._face.caminho_observado and not self._face.caminho_bloqueado),
                     rosto_procedural=self._base_usa_rosto_vivo() and not self._vida.dormindo,
                 )
             except Exception as exc:

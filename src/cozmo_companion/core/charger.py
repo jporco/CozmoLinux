@@ -228,17 +228,8 @@ def _rodas_ativas(cli: pycozmo.Client) -> bool:
     from cozmo_companion.core.pycozmo_cli import resolver_cliente
 
     c = resolver_cliente(cli)
-    st = c.robot_status
-    if st & (robot.RobotStatusFlag.IS_MOVING | robot.RobotStatusFlag.ARE_WHEELS_MOVING):
-        return True
-    if cli.robot_moving:
-        return True
-    try:
-        if abs(cli.left_wheel_speed.mmps) > 2 or abs(cli.right_wheel_speed.mmps) > 2:
-            return True
-    except AttributeError:
-        pass
-    return False
+    from cozmo_companion.core.sensory_reactions import rodas_realmente_movendo
+    return rodas_realmente_movendo(c)
 
 
 class BaseGuard:
@@ -417,6 +408,8 @@ class BaseGuard:
         """Transição saindo da base — retorna True só na primeira vez."""
         if not self._preso_na_base:
             return False
+        if modo_botao() and motivo != "botao":
+            return False
         if base_sempre_na_carga() and motivo in ("auto", "mesa"):
             return False
         if os.environ.get("BASE_NUNCA_SAIR", "1") == "1" and motivo == "auto":
@@ -585,7 +578,7 @@ class BaseGuard:
         """Destrava rodas — pickup só fora do modo botão."""
         if not self._preso_na_base:
             return False
-        if modo_botao() and motivo not in ("botao", "pickup", "mesa"):
+        if modo_botao() and motivo != "botao":
             return False
         if motivo == "pickup":
             try:
@@ -657,7 +650,7 @@ class BaseGuard:
     def tentar_liberar_pickup(self, cli: pycozmo.Client) -> bool:
         if not self._preso_na_base or not cli.robot_picked_up:
             return False
-        if modo_botao() and self._no_contato_base(cli):
+        if modo_botao():
             return False
         return self.liberar_da_base(cli, motivo="pickup")
 

@@ -330,9 +330,8 @@ class TestCompanionBase(unittest.TestCase):
         ), patch(
             "cozmo_companion.core.motor_cozmo.cortar_flood_udp_base"
         ), patch(
-            "cozmo_companion.core.companion.cozmo_rota_ap", return_value=False
-        ), patch(
-            "cozmo_companion.core.companion.cozmo_alcanavel", return_value=False
+            "cozmo_companion.core.companion.status_rede_cozmo",
+            return_value=MagicMock(online=False, rota_ap=False)
         ), patch(
             "cozmo_companion.core.companion.reconectar_wifi", return_value=True
         ) as reconectar:

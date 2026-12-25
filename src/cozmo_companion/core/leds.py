@@ -20,6 +20,7 @@ class LuzesBackpack:
 
     def __init__(self) -> None:
         self._na_base_atual: bool | None = None
+        self._quieto = False
         self._proximo_evento = 0.0
         self._rainbow_ate = 0.0
         self._rainbow_hue = 0.0
@@ -66,8 +67,17 @@ class LuzesBackpack:
             float(os.environ.get("COZMO_LED_RAINBOW_MAX_S", "90")),
         )
 
-    def tick(self, cli, *, na_base: bool) -> None:
+    def tick(self, cli, *, na_base: bool, quieto: bool = False) -> None:
         agora = time.monotonic()
+        if quieto:
+            if not self._quieto:
+                self._apagar(cli)
+                self._quieto = True
+                self._rainbow_ate = 0.0
+            return
+        if self._quieto:
+            self._quieto = False
+            self._na_base_atual = None
         if na_base:
             if self._na_base_atual is not True:
                 self._na_base_atual = True

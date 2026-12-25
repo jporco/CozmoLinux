@@ -76,9 +76,9 @@ class ConfigNoite:
             inicio=inicio,
             fim=fim,
             entrada=_faixa("ESPERA", (45.0, 120.0), 15.0),
-            sono=_faixa("SONO", (1800.0, 3000.0), 120.0),
+            sono=_faixa("SONO", (300.0, 720.0), 120.0),
             acordado=_faixa("ACORDADO", (120.0, 300.0), 60.0),
-            ronco=_faixa("RONCO", (480.0, 1080.0), 120.0),
+            ronco=_faixa("RONCO", (120.0, 240.0), 120.0),
             ronco_habilitado=os.environ.get("COZMO_NOITE_RONCO", "1") == "1",
         )
 

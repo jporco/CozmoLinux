@@ -28,6 +28,8 @@ class HardwareSnapshot:
     quiet: bool
     rx_ok: bool
     recovering: bool = False
+    upright: bool = True
+    battery_ok: bool = True
 
     @property
     def physical_base(self) -> bool:
@@ -72,9 +74,10 @@ def decide_state(s: HardwareSnapshot) -> SafetyState:
         and not effective_base
         and not s.picked_up
         and not s.sleeping
+        and s.upright and s.battery_ok
         and s.rx_ok
     )
-    camera_allowed = s.rx_ok and mode not in (CozmoMode.RECOVERY, CozmoMode.QUIET)
+    camera_allowed = s.rx_ok and s.upright and s.battery_ok and not s.picked_up and mode not in (CozmoMode.RECOVERY, CozmoMode.QUIET)
     animation_allowed = s.rx_ok and mode != CozmoMode.RECOVERY
     return SafetyState(
         mode=mode,

@@ -22,6 +22,7 @@ class Clima:
     temperatura_c: float
     atualizado_em: float
     chuva_3h: int | None = None
+    codigo_previsao: int | None = None
 
 
 class BageWeather:
@@ -40,7 +41,7 @@ class BageWeather:
             "longitude": self.lon,
             "current": "temperature_2m",
             "timezone": self.tz,
-            "hourly": "precipitation_probability",
+            "hourly": "precipitation_probability,weather_code",
             "forecast_hours": 4,
         }
         try:
@@ -56,7 +57,12 @@ class BageWeather:
                 v for t, v in zip(horario.get("time", ()), horario.get("precipitation_probability", ()))
                 if t > agora and isinstance(v, (int, float)) and 0 <= v <= 100
             ][:3]
-            return Clima(temp, time.time(), round(max(probs)) if probs else None)
+            codigos = [
+                int(v) for t,v in zip(horario.get("time", ()), horario.get("weather_code", ()))
+                if t > agora and isinstance(v, (int,float)) and 0 <= v <= 99
+            ][:3]
+            return Clima(temp, time.time(), round(max(probs)) if probs else None,
+                         max(codigos) if codigos else None)
         except (requests.RequestException, KeyError, ValueError, TypeError) as exc:
             logger.warning("Clima indisponível: %s", exc)
             return None

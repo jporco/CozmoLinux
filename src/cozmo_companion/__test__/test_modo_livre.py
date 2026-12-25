@@ -140,6 +140,7 @@ class TestModoLivre(TestCase):
         segura = MesaSegura(cli)
         segura.set_bloqueado(False)
         segura.sensores.cliff = [700] * 4
+        segura.sensores._ultima_amostra = __import__("time").monotonic()
         exp = ExploradorMesa(segura, visao_disponivel=lambda: visao,
                              obstaculo_frontal=lambda: obstaculo)
         exp._proxima = 0

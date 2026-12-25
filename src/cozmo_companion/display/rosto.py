@@ -515,13 +515,15 @@ class OlhosKeeper:
         if not self._gesto:
             if self._espera > 0:
                 self._espera -= 1
+                if noite:
+                    return protocol_encoder.DisplayImage(image=_pose_keeper("idle", 0, 0))
                 return None
-            pool = ("sorriso", "piscada", "curiosidade") if noite else tuple(_GESTOS)
+            pool = ("sorriso", "piscada", "curiosidade", "esquerda", "direita") if noite else tuple(_GESTOS)
             candidatos = [nome for nome in pool if nome not in self._recentes] or list(pool)
             nome = _rng.choice(candidatos)
             self._recentes.append(nome)
             self._gesto.extend(_GESTOS[nome])
-            self._espera = _rng.randint(12, 25) if noite else _rng.randint(2, 5)
+            self._espera = _rng.randint(6, 14) if noite else _rng.randint(2, 5)
             self.gestos += 1
         return protocol_encoder.DisplayImage(image=_pose_keeper(*self._gesto.popleft()))
 

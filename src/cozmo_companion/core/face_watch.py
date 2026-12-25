@@ -30,6 +30,7 @@ logger = logging.getLogger("cozmo.face")
 try:
     import cv2
 
+    cv2.setNumThreads(1)
     _CV2 = True
 except ImportError:
     _CV2 = False
@@ -94,11 +95,24 @@ class FaceWatch:
         self._obstaculo_bloqueado = False
         self._obstaculo_check_em = 0.0
         self._corpo_permitido = True
+        self._limite_janela = 0.0
 
         if _CV2:
             path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
             self._cascade = cv2.CascadeClassifier(path)
 
+        cli.add_handler(event.EvtNewRawCameraImage, self._on_imagem)
+
+    def rebind(self, cli) -> None:
+        """Reassocia stream ao novo cliente após reconexão; descarta imagens antigas."""
+        if cli is self.cli:
+            return
+        self.cli = cli
+        self.ativo = self._busca_ativa = self._obstaculo_ativo = False
+        self._busca_ate = self._amostra_luz_ate = self._obstaculo_check_em = 0.0
+        self._lock_rosto = False
+        self._prev_motion_frame = None
+        self._img_q = queue.Queue(maxsize=1)
         cli.add_handler(event.EvtNewRawCameraImage, self._on_imagem)
 
     @property
@@ -217,6 +231,12 @@ class FaceWatch:
         self._smooth_y = 0.0
         self._obstaculo_ativo = False
         self._obstaculo_bloqueado = False
+        self._obstaculo_check_em = 0.0
+        while not self._img_q.empty():
+            try:
+                self._img_q.get_nowait()
+            except queue.Empty:
+                break
 
     def iniciar_busca(self, duracao_s: float, na_base: bool = True) -> bool:
         if na_base and os.environ.get("COZMO_FACE_BASE", "0") != "1":
@@ -224,7 +244,8 @@ class FaceWatch:
         self.ligar(na_base=na_base)
         agora = time.monotonic()
         self._busca_ativa = True
-        self._busca_ate = agora + duracao_s
+        self._busca_ate = agora + max(2.0, duracao_s)
+        self._limite_janela = self._busca_ate if na_base else self._busca_ate + 5.0
         self._ultimo_rosto = 0.0
         self._ultimo_scan = 0.0
         self._lock_rosto = False
@@ -306,10 +327,10 @@ class FaceWatch:
         cur = self.cli.head_angle.radians
 
         if (
-            agora - self._ultimo_head >= FACE_TRACK_MIN_S
+            agora - self._ultimo_head >= max(FACE_TRACK_MIN_S, 0.75 if self._na_base else 0.35)
             and abs(alvo_head - cur) >= DEADBAND_Y
         ):
-            self.cli.set_head_angle(alvo_head, max_speed=12.0)
+            self.cli.set_head_angle(alvo_head, max_speed=2.0 if self._na_base else 4.0)
             self._ultimo_head = agora
 
         # Corpo só se FACE_CORPO_MESA=1 (desligado por padrão).
@@ -347,14 +368,14 @@ class FaceWatch:
         if not self._busca_ativa and self._amostra_luz_ate <= 0 and not self._obstaculo_ativo:
             return
         try:
-            self._img_q.put_nowait(imagem)
+            self._img_q.put_nowait((time.monotonic(), imagem))
         except queue.Full:
             try:
                 self._img_q.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._img_q.put_nowait(imagem)
+                self._img_q.put_nowait((time.monotonic(), imagem))
             except queue.Full:
                 pass
 
@@ -371,8 +392,16 @@ class FaceWatch:
         if agora - self._ultimo_frame < intervalo:
             return
         try:
-            imagem = self._img_q.get_nowait()
+            capturada, imagem = self._img_q.get_nowait()
         except queue.Empty:
+            return
+        # Consumir só a imagem mais nova: nunca acumular atraso.
+        while True:
+            try:
+                capturada, imagem = self._img_q.get_nowait()
+            except queue.Empty:
+                break
+        if agora - capturada > 0.6:
             return
         self._ultimo_frame = agora
         self._analisar_imagem(imagem, luz_apenas=luz_apenas)
@@ -396,13 +425,19 @@ class FaceWatch:
         if getattr(self, "_obstaculo_ativo", False):
             self._checar_obstaculo(cinza)
 
-        if luz_apenas or self._cascade is None:
+        if luz_apenas:
             return
         if not self._busca_ativa:
             # Só vigilância de obstáculo — pula cascade/movimento (mais barato).
             return
 
-        self._emitir_movimento(cinza)
+        # Movimento da própria cabeça muda todo o quadro; não reagir ao eco.
+        if time.monotonic() >= getattr(self.cli, "_cozmo_cabeca_programatica_ate", 0.0):
+            self._emitir_movimento(cinza)
+        else:
+            self._prev_motion_frame = None
+        if self._cascade is None or media_luz < 25:
+            return
         faces = self._cascade.detectMultiScale(
             cinza,
             scaleFactor=1.12,
@@ -447,7 +482,7 @@ class FaceWatch:
                 data={"x": ox, "y": oy, "base": self._na_base},
             )
         )
-        self._busca_ate = max(self._busca_ate, self._ultimo_rosto + FACE_EXTEND_S)
+        self._busca_ate = min(getattr(self, "_limite_janela", self._busca_ate + 5), max(self._busca_ate, self._ultimo_rosto + FACE_EXTEND_S))
         self._suavizar(ox, oy)
         self._aplicar_rastreio()
 
@@ -504,7 +539,7 @@ class FaceWatch:
         elif novo <= piso:
             self._scan_dir = 1
             novo = piso
-        self.cli.set_head_angle(novo, max_speed=8.0)
+        self.cli.set_head_angle(novo, max_speed=2.0 if self._na_base else 4.0)
 
     def tocar_busca(self, grupos_disponiveis: set[str]) -> None:
         candidatos = (

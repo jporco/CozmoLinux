@@ -162,8 +162,8 @@ class TestCharger(unittest.TestCase):
     def test_saiu_da_base_so_uma_vez(self):
         g = BaseGuard()
         g._preso_na_base = True
-        self.assertTrue(g.saiu_da_base(motivo="pickup"))
-        self.assertFalse(g.saiu_da_base(motivo="pickup"))
+        self.assertTrue(g.saiu_da_base(motivo="botao"))
+        self.assertFalse(g.saiu_da_base(motivo="botao"))
         self.assertFalse(g.preso_na_base)
 
 
@@ -230,7 +230,7 @@ class TestCharger(unittest.TestCase):
             else:
                 os.environ["COZMO_BASE_SEMPRE_CARGA"] = prev
 
-    def test_pickup_libera_modo_botao(self):
+    def test_pickup_nao_libera_modo_botao(self):
         g = BaseGuard()
         cli = MagicMock()
         cli.robot_picked_up = True
@@ -246,8 +246,8 @@ class TestCharger(unittest.TestCase):
             with unittest.mock.patch.object(
                 g, "_confirmado_fora_da_base", return_value=True
             ):
-                self.assertTrue(g.tentar_liberar_pickup(cli))
-            self.assertFalse(g.preso_na_base)
+                self.assertFalse(g.tentar_liberar_pickup(cli))
+            self.assertTrue(g.preso_na_base)
         finally:
             if prev is None:
                 os.environ.pop("BASE_MODO_BOTAO", None)

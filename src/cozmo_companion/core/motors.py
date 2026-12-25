@@ -26,14 +26,8 @@ class MotorWatchdog:
     _CANCEL_COOLDOWN = float(os.environ.get("MOTOR_CANCEL_COOLDOWN_S", "3.0"))
 
     def _rodando(self, cli: pycozmo.Client) -> bool:
-        if cli.robot_moving:
-            return True
-        try:
-            if abs(cli.left_wheel_speed.mmps) > 4 or abs(cli.right_wheel_speed.mmps) > 4:
-                return True
-        except AttributeError:
-            pass
-        return False
+        from cozmo_companion.core.sensory_reactions import rodas_realmente_movendo
+        return rodas_realmente_movendo(cli)
 
     def tick(
         self,
@@ -47,31 +41,34 @@ class MotorWatchdog:
         travado = na_base
         if not modo_botao():
             travado = travado or em_base(cli)
+        rodando = self._rodando(cli)
         if travado or cli.robot_picked_up:
-            from cozmo_companion.core.motor_cozmo import _base_clip_sem_rodas_ativo
-
-            rodando = self._rodando(cli)
-            if _base_clip_sem_rodas_ativo(cli) and not rodando:
-                return
-            if rodando and not rosto_procedural:
-                try:
-                    cli.cancel_anim()
-                except Exception:
-                    pass
-                logger.warning("Rodas ativas na base — parando animação e motores")
-            cli.stop_all_motors()
-            self._ultimo_stop = agora
+            # A trava de transporte já bloqueia todos os comandos de rodas.
+            # NÃO mandar StopAllMotors a cada tick parado: interrompe a cabeça
+            # e inunda o rádio. Parada imediata se houver roda real.
+            if rodando and agora - self._ultimo_stop >= 0.25:
+                if not rosto_procedural:
+                    try:
+                        cli.cancel_anim()
+                    except Exception:
+                        pass
+                cli.stop_all_motors()
+                self._ultimo_stop = agora
+                logger.warning("Rodas ativas com trava — motores parados")
             self._desde = 0.0
             return
 
-        if movimento_permitido:
-            self._desde = agora
-            return
-
-        if not self._rodando(cli):
+        if not rodando:
             self._desde = 0.0
             return
 
+        if not movimento_permitido:
+            if agora - self._ultimo_stop >= 0.25:
+                cli.stop_all_motors()
+                self._ultimo_stop = agora
+                logger.warning("Rodas paradas — permissão/sensor perdido")
+            self._desde = 0.0
+            return
         if self._desde <= 0:
             self._desde = agora
             return

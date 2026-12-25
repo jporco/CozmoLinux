@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import random
 import time
@@ -42,6 +43,9 @@ class VivoNaBase:
         self._braco_baixar_em = 0.0
         self._braco_seq: list[tuple[float, float]] = []
         self._ultimo_cabeca = 0.0
+        self._estado_cabeca: str | None = None
+        self._proximo_gesto_cabeca = 0.0
+        self._retorno_cabeca = 0.0
 
     def braco_notif(self, cli: "pycozmo.Client") -> None:
         """Dois toques rápidos — braço sobe/desce."""
@@ -68,25 +72,66 @@ class VivoNaBase:
         cli._cozmo_cabeca_programatica_ate = time.monotonic() + 1.5
         cli.set_head_angle(max(min_a, min(max_a, alvo)))
 
-    def tick_cabeca_base(self, cli: "pycozmo.Client") -> None:
-        """Movimento sutil da cabeça — sem animação (não mata UDP)."""
-        agora = time.monotonic()
-        intervalo = float(os.environ.get("BASE_HEAD_MOVE_S", "22"))
-        if agora - self._ultimo_cabeca < intervalo * random.uniform(0.85, 1.15):
+    def tick_cabeca_base(
+        self, cli: "pycozmo.Client", *, noite: bool = False,
+        dormindo: bool = False, permitido: bool = True, reservar=lambda: True,
+    ) -> None:
+        """Postura e gestos esparsos, apenas cabeça; nunca insistir no motor."""
+        if not permitido or os.environ.get("BASE_HEAD_RESET", "1") != "1":
             return
-        self._ultimo_cabeca = agora
-        min_a = robot.MIN_HEAD_ANGLE.radians
-        max_a = robot.MAX_HEAD_ANGLE.radians
-        centro = angulo_cabeca_neutro()
-        alvo = centro + random.uniform(-0.04, 0.07)
+        agora = time.monotonic()
+        if agora - self._ultimo_cabeca < 3.0:
+            return
         try:
-            cli._cozmo_cabeca_programatica_ate = agora + 1.5
-            cli.set_head_angle(
-                max(min_a, min(max_a, alvo)),
-                max_speed=float(os.environ.get("BASE_HEAD_SPEED", "6.0")),
+            atual = float(cli.head_angle.radians)
+        except (AttributeError, TypeError, ValueError):
+            return
+        if not math.isfinite(atual):
+            return
+        centro = angulo_cabeca_neutro()
+        estado = "sono" if dormindo else "noite" if noite else "dia"
+        repouso = math.radians(-12)  # folga do fim de curso (-25°)
+        alvo = None
+        motivo = ""
+        if estado != self._estado_cabeca:
+            alvo = repouso if dormindo else centro
+            motivo = "cochilar" if dormindo else "acordar" if self._estado_cabeca == "sono" else "postura"
+        elif dormindo:
+            if agora >= self._proximo_gesto_cabeca and abs(atual - repouso) > math.radians(9):
+                alvo, motivo = repouso, "repouso"
+        elif self._retorno_cabeca and agora >= self._retorno_cabeca:
+            alvo, motivo = centro, "retorno"
+        elif not self._retorno_cabeca and agora >= self._proximo_gesto_cabeca:
+            if abs(atual - centro) > math.radians(9):
+                alvo, motivo = centro, "corrigir postura"
+            else:
+                alvo = centro + math.radians(random.choice((-1, 1)) * random.uniform(6, 11))
+                motivo = "olhar"
+        if alvo is None:
+            return
+        alvo = max(robot.MIN_HEAD_ANGLE.radians, min(robot.MAX_HEAD_ANGLE.radians, alvo))
+        if abs(atual - alvo) >= math.radians(2.5):
+            if not reservar():
+                return
+            self._ultimo_cabeca = agora
+            cli._cozmo_cabeca_programatica_ate = agora + 2.5
+            try:
+                cli.set_head_angle(alvo, accel=3.0, max_speed=1.4 if noite else 1.8, duration=0.0)
+            except Exception as exc:
+                logger.warning("Cabeça base: comando adiado: %s", exc)
+                return
+            logger.info("Cabeça base: %s %.1f° → %.1f° (%s)", motivo,
+                        math.degrees(atual), math.degrees(alvo), estado)
+        self._estado_cabeca = estado
+        intervalo = max(20.0, float(os.environ.get("BASE_HEAD_MOVE_S", "40")))
+        if motivo == "olhar":
+            self._retorno_cabeca = agora + random.uniform(5.0, 9.0)
+        else:
+            self._retorno_cabeca = 0.0
+            self._proximo_gesto_cabeca = agora + (
+                60.0 if dormindo else random.uniform(45.0, 80.0) if noite
+                else intervalo * random.uniform(0.8, 1.3)
             )
-        except (AttributeError, TypeError):
-            pass
 
     def reagir_falar(self, cli: "pycozmo.Client") -> None:
         agora = time.monotonic()

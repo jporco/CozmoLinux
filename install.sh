@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
 VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION" 2>/dev/null || true)"
-VERSION="${VERSION:-3.2.0}"
+VERSION="${VERSION:-3.3.0}"
 
 case "${1:-}" in
   -h|--help)

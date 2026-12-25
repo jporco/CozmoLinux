@@ -27,6 +27,23 @@ class VisorClima:
         dado = self._atual()
         return None if dado is None else f"Bagé {round(dado.temperatura_c)}°C"
 
+    def cartao_gesto(self, indice):
+        """Uma tela por sacudida; dados em cache, nunca HTTP no loop."""
+        from cozmo_companion.core.hora import hora_curta
+        if indice % 3 == 0:
+            return hora_curta()
+        dado = self._atual()
+        if dado is None:
+            return "Sem clima"
+        if indice % 3 == 1:
+            return f"{round(dado.temperatura_c)}°C"
+        codigo = dado.codigo_previsao
+        if codigo is not None:
+            cond = ("Tormenta" if codigo >= 95 else "Neve" if codigo in (71,73,75,77,85,86) else "Chuva" if codigo >= 51 else
+                    "Nevoeiro" if codigo >= 45 else "Nuvens" if codigo >= 1 else "Claro")
+            return f"{cond} {dado.chuva_3h}%" if dado.chuva_3h is not None else cond
+        return f"Chuva 3h {dado.chuva_3h}%" if dado.chuva_3h is not None else "Sem previsão"
+
     def toque(self):
         self.toque_clima = not self.toque_clima
         return None if self.toque_clima else self.texto()

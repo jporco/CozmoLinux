@@ -1,6 +1,6 @@
 ![CozmoLinux — O Cozmo junto do seu desktop Linux.](docs/portfolio/banner.svg)
 
-# CozmoLinux 3.2.0
+# CozmoLinux 3.3.0
 
 Controle e acompanhe um robô Anki Cozmo pelo Linux sem depender do celular. O foco é manter um modo base estável na estação de carregamento, com reações a sensores, notificações KDE e recursos de voz.
 
@@ -16,7 +16,7 @@ Render gerado pelo módulo original da tela OLED, com notificação fictícia e 
 
 ## English
 
-Run an **Anki Cozmo** robot from a Linux PC — no phone required. CozmoLinux 3.2.0 connects over Wi-Fi, keeps the robot on the charger, uses the original Cozmo animation/behavior resources, reacts to face, sound, touch and motion, shows notifications on the OLED, and supports voice wake word + optional local LLM chat (Ollama).
+Run an **Anki Cozmo** robot from a Linux PC — no phone required. CozmoLinux 3.3.0 connects over Wi-Fi, keeps the robot on the charger, uses the original Cozmo animation/behavior resources, reacts to face, sound, touch and motion, shows notifications on the OLED, and supports voice wake word + optional local LLM chat (Ollama).
 
 This release is focused on a reliable base mode: the original animation clips are sanitized before transmission so wheels, lift and body motion cannot be sent while docked. The free mode keeps the normal Cozmo behavior path.
 
@@ -103,7 +103,17 @@ cozmo help
 
 `cozmo stop` keeps both user services stopped for the current session without disabling their normal start at login/reboot. `cozmo start` uses the normal service startup; the robot may still be waiting for Wi-Fi, shown separately in `cozmo status`. Logs are in `cozmo-companion.log` and `guardian.log`.
 
-## What's new in 3.2.0
+## What's new in 3.3.0
+
+- Only the physical top button changes base/free mode. Pickup, charging contact and sleep never unlock the wheels.
+- Natural head posture, timed day/night behaviour and quiet, varied naps; actual wheel-speed telemetry avoids spurious wakeups and redundant motor stops.
+- Shake in base mode to cycle one card at a time (clock, temperature, three-hour forecast). Free mode uses original dizzy animations.
+- Intermittent, local camera observation with a bounded frame queue; fresh cliff data, orientation, battery and vision guard short supervised movement.
+- 595 automated tests passed in an isolated environment. Physical camera, live weather and head posture were verified; physical shake/free-navigation and overnight validation are still pending.
+
+See [sensor behaviour and safety](docs/comportamento-sensores.md).
+
+## Previous release (3.2.0)
 
 - 13 varied petting reactions and 8 wake-up expressions, using motion inference rather than requiring head displacement.
 - Configurable night routine (22:00–07:00 by default), quiet naps and optional local sound effects.
@@ -114,7 +124,7 @@ See [night behaviour and safety](docs/vida-noturna.md).
 
 ## Features
 
-- **No phone** — direct UDP via [pycozmo](https://github.com/zaydman/pycozmo)
+- **No phone** — direct UDP via [pycozmo](https://github.com/zayfod/pycozmo)
 - **Official behavior resources** — reactions are resolved from the installed `AnimationTriggerMap` and behavior trigger map
 - **Charger / base mode** — wheels, lift and body motion disabled while docked; head button toggles base vs free intent
 - **Dynamic OLED** — original clip variants are selected with anti-repeat and light-aware timing; the OLED is kept visible
@@ -167,9 +177,9 @@ MIT — see [LICENSE](LICENSE). Not affiliated with Anki or Digital Dream Labs.
 
 ## Português (Brasil)
 
-# CozmoLinux 3.2.0
+# CozmoLinux 3.3.0
 
-Controle um **Anki Cozmo** pelo Linux — **sem celular**. O CozmoLinux 3.2.0 conecta via Wi-Fi, mantém o robô na base carregando, usa os recursos originais de animação/comportamento do Cozmo, reage a câmera, som, toque e movimento, mostra notificações no OLED, toca bips curtos no **alto-falante do Cozmo** e aceita palavra de ativação + chat opcional com LLM local (Ollama).
+Controle um **Anki Cozmo** pelo Linux — **sem celular**. O CozmoLinux 3.3.0 conecta via Wi-Fi, mantém o robô na base carregando, usa os recursos originais de animação/comportamento do Cozmo, reage a câmera, som, toque e movimento, mostra notificações no OLED, toca bips curtos no **alto-falante do Cozmo** e aceita palavra de ativação + chat opcional com LLM local (Ollama).
 
 No modo base, os clips originais são sanitizados antes do envio: rodas, elevador e movimento do corpo nunca são transmitidos enquanto o robô está encaixado. No modo livre, o fluxo normal do Cozmo permanece disponível.
 
@@ -236,7 +246,17 @@ cozmo help
 
 O comando `cozmo stop` mantém os dois serviços parados nesta sessão; não desabilita a inicialização normal ao entrar no sistema novamente. `cozmo start` usa a partida normal dos serviços, preservando a política de base. Se o robô estiver desligado ou fora do Wi-Fi, o estado dos serviços e o da conexão são mostrados separadamente em `cozmo status`. Os logs estão em `cozmo-companion.log` e `guardian.log`.
 
-## Novidades da 3.2.0
+## Novidades da 3.3.0
+
+- Somente o botão físico superior alterna os modos base e livre; levantar ou perder contato não destrava rodas.
+- Postura natural da cabeça, cochilos e roncos noturnos; velocidade medida das rodas evita despertares falsos e comandos redundantes.
+- Sacudida na base alterna uma tela por vez: hora, temperatura, previsão de três horas. Fora da base, reações originais de tontura.
+- Câmera local intermitente, fila curta, sensores de chão, orientação e bateria protegem os deslocamentos supervisionados.
+- 595 testes automatizados aprovados. Câmera, clima e postura verificados no robô; validação física de sacudidas, navegação livre e sono ainda pendente.
+
+Veja [comportamento e sensores](docs/comportamento-sensores.md).
+
+## Versão anterior (3.2.0)
 
 - 13 reações de carinho e 8 de despertar, com detecção por movimento físico e sem forçar a cabeça.
 - Rotina noturna configurável (22h–07h por padrão), cochilos e roncos discretos opcionais.
@@ -249,7 +269,9 @@ Veja [comportamento noturno e segurança](docs/vida-noturna.md) e [visor da base
 
 - Sem celular (UDP)
 - Recursos originais do app: `AnimationTriggerMap` + mapa de reações do behavior system
-- Modo base (sem rodas, elevador ou corpo na base) e modo livre (fora da base)
+- Modo base travado por padrão e modo livre armado somente pelo botão superior; o contato físico nunca autoriza rodas.
+- No modo base, uma sacudida por cartão: hora → temperatura → previsão. No modo livre, reações originais de tontura.
+- [Política dos sensores e limites de segurança](docs/comportamento-sensores.md)
 - OLED dinâmico com variações dos clips originais, anti-repetição e reação à luz
 - Reações a rosto/câmera, som, toque na cabeça, levantar, sacudir, impacto e carregador
 - Notificações KDE → OLED + bip no Cozmo

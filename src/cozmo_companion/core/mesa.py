@@ -61,17 +61,24 @@ class SensoresMesa:
         self.cliff: list[int] = [0, 0, 0, 0]
         self._baseline: list[int] | None = None
         self._amostras_chao = 0
+        self._ultima_amostra = 0.0
         cli.add_handler(protocol_encoder.RobotState, self._on_state)
 
     def _on_state(self, _pkt_src, pkt: protocol_encoder.RobotState) -> None:
         cli = self.cli
         self.cliff = list(pkt.cliff_data_raw)
+        self._ultima_amostra = time.monotonic()
         if self._segura.movimento_travado(cli):
             return
         if cli.robot_picked_up:
             return
-        ativos = [v for v in self.cliff if _sensor_ativo(v)]
-        if not ativos or max(ativos) < CLIFF_MIN_RAW:
+        # O Cozmo HW4 possui um sensor de precipício; o protocolo reserva 4 campos.
+        # Nunca trate um zero de um canal calibrado como piso seguro.
+        canais = self._canais_esperados()
+        if not canais or any(self.cliff[i] < CLIFF_MIN_RAW for i in canais) or cliff_detectado(cli):
+            return
+        from cozmo_companion.core.sensory_reactions import rodas_realmente_movendo
+        if rodas_realmente_movendo(cli):
             return
         if self._baseline is None:
             self._baseline = self.cliff.copy()
@@ -90,20 +97,30 @@ class SensoresMesa:
             return False
         if cliff_detectado(self.cli):
             return True
-        ativos = [v for v in self.cliff if _sensor_ativo(v)]
-        if not ativos:
-            return False
+        canais = self._canais_esperados()
+        if not canais:
+            return True
+        for i in canais:
+            valor = self.cliff[i]
+            base = self._baseline[i] if self._baseline else 0
+            if valor < CLIFF_MIN_RAW or (base > 0 and valor < base * CLIFF_RATIO):
+                return True
+        return False
+
+    def _canais_esperados(self):
+        if len(self.cliff) != 4:
+            return ()
+        cfg = os.environ.get("COZMO_CLIFF_CHANNELS", "")
+        if cfg:
+            try:
+                return tuple(sorted({int(i) for i in cfg.split(",") if 0 <= int(i) < 4}))
+            except ValueError:
+                return ()
+        # Canal 0 é o sensor do modelo original. Em outro HW, preservar canais
+        # efetivamente vistos na calibração; jamais descartar canal ao cair a zero.
         if self._baseline:
-            for atual, base in zip(self.cliff, self._baseline):
-                if not _sensor_ativo(atual) and not _sensor_ativo(base):
-                    continue
-                if _sensor_ativo(base) and _sensor_ativo(atual):
-                    if atual < base * CLIFF_RATIO:
-                        return True
-                elif _sensor_ativo(atual) and atual < CLIFF_MIN_RAW:
-                    return True
-            return False
-        return min(ativos) < CLIFF_MIN_RAW
+            return tuple(i for i,v in enumerate(self._baseline) if v > 0) or (0,)
+        return tuple(i for i,v in enumerate(self.cliff) if v >= CLIFF_MIN_RAW) or (0,)
 
     def sensor_mais_fraco(self) -> int:
         return min(range(4), key=lambda i: self.cliff[i] if _sensor_ativo(self.cliff[i]) else 99999)
@@ -111,7 +128,8 @@ class SensoresMesa:
     @property
     def chao_observado(self) -> bool:
         ativos = [v for v in self.cliff if _sensor_ativo(v)]
-        return bool(ativos) and min(ativos) >= CLIFF_MIN_RAW
+        recente = time.monotonic() - getattr(self, "_ultima_amostra", 0.0) <= 0.6
+        return recente and bool(self._canais_esperados()) and not self.perigo_borda()
 
 
 class MesaSegura:
@@ -123,6 +141,14 @@ class MesaSegura:
         self._cliff_configurado = None
         self.sensores = SensoresMesa(cli, self)
         self._ultimo_susto = 0.0
+        cli.add_handler(event.EvtCliffDetectedChange, self._on_cliff)
+
+    def rebind(self, cli) -> None:
+        if cli is self.cli:
+            return
+        self.cli = cli
+        self._cliff_configurado = None
+        self.sensores = SensoresMesa(cli, self)
         cli.add_handler(event.EvtCliffDetectedChange, self._on_cliff)
 
     def rodas_travadas(self, cli: pycozmo.Client) -> bool:
@@ -263,23 +289,17 @@ class ExploradorMesa:
 
     def _emergencia(self, cli: pycozmo.Client, motivo: str = "borda") -> None:
         agora = time.monotonic()
-        if agora - self._ultima_emergencia < MESA_EMERG_COOLDOWN:
-            return
-        self._ultima_emergencia = agora
-        self._pos_emergencia = True
+        # Parada nunca depende do cooldown: ele só limita o log.
         self._parar(cli)
-        grupos = set(cli.animation_groups.keys())
-        if "ReactToCliff" in grupos:
-            cli.play_anim_group("ReactToCliff")
-        elif "ReactToPokeStartled" in grupos:
-            cli.play_anim_group("ReactToPokeStartled")
-        self._estado = "recuando"
-        self._ate = agora + random.uniform(0.3, 0.6)
-        cli.drive_wheels(-MESA_RECUO_VEL, -MESA_RECUO_VEL)
-        logger.info("Recuando (%s).", motivo)
+        self._pos_emergencia = True
+        self._estado = "pausa"
+        self._ate = agora + 3.0
+        if agora - self._ultima_emergencia >= MESA_EMERG_COOLDOWN:
+            self._ultima_emergencia = agora
+            logger.info("Exploração parada (%s); aguarda chão e visão seguros.", motivo)
 
     def _drive(self, cli: pycozmo.Client, left: float, right: float) -> None:
-        if self._segura.rodas_travadas(cli):
+        if self._segura.rodas_travadas(cli) or not self._segura.sensores.chao_observado:
             return
         from cozmo_companion.core.debug_trace import dbg
 

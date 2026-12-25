@@ -23,11 +23,11 @@ class CartoesBase:
             self._rotulo = rotulo
             return True
 
-    def retirar(self, agora):
+    def retirar(self, agora, *, somente_prioritario=False):
         with self._lock:
             if agora >= self._vence:
                 self._fila.clear()
-            if not self._fila:
+            if not self._fila or (somente_prioritario and self._prioridade < 2):
                 return None, None
             pkt, rotulo = self._fila.popleft(), self._rotulo
             self._rotulo = None
